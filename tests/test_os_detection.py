@@ -44,17 +44,32 @@ def load_validator_module():
     return module
 
 
+def _ansible_bool(val):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "yes", "1", "on")
+    return bool(val)
+
+
 def eval_jinja_condition(expr: str, context: dict) -> bool:
-    """Evaluate a real Ansible/Jinja2 boolean expression when jinja2 is installed."""
+    """Evaluate a condition using Ansible's real `{% if <expr> %}` statement block.
+
+    This mirrors Ansible's Conditional evaluator so bare inline `if ... else`
+    expressions inside `assert.that` / `when` fail with TemplateSyntaxError
+    just as they do on real endpoints.
+    """
     assert jinja2 is not None
     env = jinja2.Environment(undefined=jinja2.StrictUndefined)
-    compiled = env.compile_expression(expr, undefined_to_none=False)
-    return bool(compiled(**context))
+    env.filters["bool"] = _ansible_bool
+    template = env.from_string("{% if " + expr + " %}True{% else %}False{% endif %}")
+    return template.render(**context) == "True"
 
 
 def eval_jinja_string(template_str: str, context: dict) -> str:
     assert jinja2 is not None
     env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+    env.filters["bool"] = _ansible_bool
     return env.from_string(template_str).render(**context)
 
 
@@ -214,11 +229,17 @@ class TestRolesAndInventoryOSClassification(unittest.TestCase):
         cls.ubuntu26_vars = yaml.safe_load(
             (REPO_ROOT / "inventory" / "group_vars" / "ubuntu26.yml").read_text(encoding="utf-8")
         )
-        cls.precheck_tasks = yaml.safe_load(
+        cls.precheck_main_tasks = yaml.safe_load(
             (REPO_ROOT / "roles" / "precheck" / "tasks" / "main.yml").read_text(encoding="utf-8")
         )
-        cls.validation_tasks = yaml.safe_load(
+        cls.precheck_os_tasks = yaml.safe_load(
+            (REPO_ROOT / "roles" / "precheck" / "tasks" / "os_check.yml").read_text(encoding="utf-8")
+        )
+        cls.validation_main_tasks = yaml.safe_load(
             (REPO_ROOT / "roles" / "wazuh_validation" / "tasks" / "main.yml").read_text(encoding="utf-8")
+        )
+        cls.validation_os_tasks = yaml.safe_load(
+            (REPO_ROOT / "roles" / "wazuh_validation" / "tasks" / "os_check.yml").read_text(encoding="utf-8")
         )
 
     def test_inventory_group_vars_contract(self):
@@ -239,10 +260,15 @@ class TestRolesAndInventoryOSClassification(unittest.TestCase):
         self.assertEqual(self.ubuntu26_vars["soc5_expected_os_version"], "26.04")
         self.assertNotIn("soc5_expected_os_major_version", self.ubuntu26_vars)
 
-    def test_no_role_compares_raw_distribution_version_against_supported_os(self):
+    def test_roles_import_os_check_and_avoid_inline_conditionals_in_assert(self):
+        self.assertEqual(self.precheck_main_tasks[0].get("ansible.builtin.import_tasks"), "os_check.yml")
+        self.assertEqual(self.validation_main_tasks[0].get("ansible.builtin.import_tasks"), "os_check.yml")
+
         for role_name, tasks in (
-            ("precheck", self.precheck_tasks),
-            ("wazuh_validation", self.validation_tasks),
+            ("precheck/main", self.precheck_main_tasks),
+            ("precheck/os_check", self.precheck_os_tasks),
+            ("wazuh_validation/main", self.validation_main_tasks),
+            ("wazuh_validation/os_check", self.validation_os_tasks),
         ):
             with self.subTest(role=role_name):
                 for task in tasks:
@@ -260,10 +286,15 @@ class TestRolesAndInventoryOSClassification(unittest.TestCase):
                             expr,
                             f"{role_name} must not compare raw distribution_version directly against soc5_expected_os_version",
                         )
+                        self.assertNotIn(
+                            " if ",
+                            f" {expr} ",
+                            f"{role_name} assert.that must not use inline if/else expressions (breaks Ansible statement blocks)",
+                        )
 
     def test_validation_payload_includes_os_major_version(self):
         payload_task = next(
-            t for t in self.validation_tasks
+            t for t in self.validation_main_tasks
             if t.get("name", "").startswith("Validate | Build non-secret")
         )
         payload = payload_task["ansible.builtin.set_fact"]["wazuh_validation_payload"]
@@ -295,8 +326,8 @@ class TestRolesAndInventoryOSClassification(unittest.TestCase):
         ]
 
         role_specs = (
-            ("precheck", self.precheck_tasks, "precheck_os_match_version", "precheck_supported_os", "precheck_supported_architectures"),
-            ("wazuh_validation", self.validation_tasks, "wazuh_validation_os_match_version", "wazuh_validation_supported_os", None),
+            ("precheck", self.precheck_os_tasks, "precheck_os_match_version", "precheck_supported_os", "precheck_supported_architectures"),
+            ("wazuh_validation", self.validation_os_tasks, "wazuh_validation_os_match_version", "wazuh_validation_supported_os", None),
         )
 
         for label, facts, gv, expect_supported, expect_inv_ok in matrix:
@@ -305,8 +336,6 @@ class TestRolesAndInventoryOSClassification(unittest.TestCase):
                 self.assertEqual(os_ok, expect_supported)
                 self.assertEqual(inv_ok, expect_inv_ok)
 
-                # When jinja2 is installed (e.g. on the Ansible Controller), evaluate
-                # the ACTUAL role YAML Jinja2 expressions verbatim.
                 if jinja2 is not None:
                     for role_name, tasks, match_var, sup_var, arch_var in role_specs:
                         resolve_expr = tasks[0]["ansible.builtin.set_fact"][match_var]
@@ -320,7 +349,7 @@ class TestRolesAndInventoryOSClassification(unittest.TestCase):
                             ctx.update(gv)
                         ctx[match_var] = eval_jinja_string(resolve_expr, ctx)
 
-                        # Supported OS assertion (task index 1)
+                        # Task 1: Supported OS assertion (evaluated inside real {% if %} block)
                         sup_conditions = tasks[1]["ansible.builtin.assert"]["that"]
                         sup_result = True
                         for cond in sup_conditions:
@@ -329,11 +358,13 @@ class TestRolesAndInventoryOSClassification(unittest.TestCase):
                                 break
                         self.assertEqual(sup_result, expect_supported, f"{role_name} supported check failed for {label}")
 
-                        # Inventory classification assertion (task index 2)
+                        # Task 2 + Task 3: Boolean set_fact + simple inventory classification assertion
                         when_conditions = tasks[2].get("when", [])
                         should_run = all(eval_jinja_condition(w, ctx) for w in when_conditions)
                         if should_run:
-                            inv_conditions = tasks[2]["ansible.builtin.assert"]["that"]
+                            for fact_name, fact_expr in tasks[2]["ansible.builtin.set_fact"].items():
+                                ctx[fact_name] = eval_jinja_string(fact_expr, ctx)
+                            inv_conditions = tasks[3]["ansible.builtin.assert"]["that"]
                             inv_result = all(eval_jinja_condition(c, ctx) for c in inv_conditions)
                             self.assertEqual(inv_result, expect_inv_ok, f"{role_name} inventory check failed for {label}")
 

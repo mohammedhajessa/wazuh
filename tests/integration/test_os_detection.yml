@@ -1,0 +1,194 @@
+---
+# SOC5-ANSIBLE — Real Ansible Integration Tests for OS Detection & Inventory Classification
+#
+# Executes the ACTUAL tasks in roles/precheck/tasks/os_check.yml and
+# roles/wazuh_validation/tasks/os_check.yml using the REAL production
+# inventory/group_vars/ files against simulated Debian 13.x, Ubuntu 24.04,
+# Ubuntu 26.04, unsupported OS versions, and misclassified inventory hosts.
+#
+# Usage (from repository root):
+#   ansible-playbook -i tests/integration/inventory.yml tests/integration/test_os_detection.yml
+
+- name: SOC5 Integration | Positive OS Detection & Inventory Classification (Debian 13.x, Ubuntu 24.04, Ubuntu 26.04)
+  hosts: os_detection_pass
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Load real global SOC5 defaults
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../../inventory/group_vars/all/defaults.yml"
+
+    - name: Load real inventory OS group_vars file for this test host
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../../inventory/group_vars/{{ sim_group_var_file }}"
+      when: (sim_group_var_file | default('') | length) > 0
+
+    - name: Inject simulated ansible_facts for this OS scenario
+      ansible.builtin.set_fact:
+        ansible_facts: "{{ sim_facts }}"
+
+    - name: Run real precheck OS support & inventory classification tasks
+      ansible.builtin.include_role:
+        name: precheck
+        tasks_from: os_check.yml
+
+    - name: Run real wazuh_validation OS support & inventory classification tasks
+      ansible.builtin.include_role:
+        name: wazuh_validation
+        tasks_from: os_check.yml
+
+- name: SOC5 Integration | Negative OS Detection & Inventory Misclassification Guardrails
+  hosts: os_detection_fail
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Load real global SOC5 defaults
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../../inventory/group_vars/all/defaults.yml"
+
+    - name: Load real inventory OS group_vars file for this test host
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../../inventory/group_vars/{{ sim_group_var_file }}"
+      when: (sim_group_var_file | default('') | length) > 0
+
+    - name: Inject simulated ansible_facts for this negative scenario
+      ansible.builtin.set_fact:
+        ansible_facts: "{{ sim_facts }}"
+
+    - name: Verify precheck rejects this invalid/misclassified host for the expected reason
+      block:
+        - name: Initialize precheck failure marker
+          ansible.builtin.set_fact:
+            precheck_rejected: false
+            precheck_fail_msg: ""
+
+        - name: Run real precheck OS checks (expected to fail)
+          ansible.builtin.include_role:
+            name: precheck
+            tasks_from: os_check.yml
+      rescue:
+        - name: Record precheck rejection details
+          ansible.builtin.set_fact:
+            precheck_rejected: true
+            precheck_fail_msg: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Assert precheck failed with expected diagnostic message (not a Jinja/syntax error)
+      ansible.builtin.assert:
+        that:
+          - precheck_rejected | bool
+          - expected_fail_substring in precheck_fail_msg
+        fail_msg: >-
+          Expected precheck to fail on {{ inventory_hostname }} with '{{ expected_fail_substring }}',
+          but got rejected={{ precheck_rejected }}, msg='{{ precheck_fail_msg }}'.
+
+    - name: Verify wazuh_validation rejects this invalid/misclassified host for the expected reason
+      block:
+        - name: Initialize wazuh_validation failure marker
+          ansible.builtin.set_fact:
+            validation_rejected: false
+            validation_fail_msg: ""
+
+        - name: Run real wazuh_validation OS checks (expected to fail)
+          ansible.builtin.include_role:
+            name: wazuh_validation
+            tasks_from: os_check.yml
+      rescue:
+        - name: Record wazuh_validation rejection details
+          ansible.builtin.set_fact:
+            validation_rejected: true
+            validation_fail_msg: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Assert wazuh_validation failed with expected diagnostic message (not a Jinja/syntax error)
+      ansible.builtin.assert:
+        that:
+          - validation_rejected | bool
+          - expected_fail_substring in validation_fail_msg
+        fail_msg: >-
+          Expected wazuh_validation to fail on {{ inventory_hostname }} with '{{ expected_fail_substring }}',
+          but got rejected={{ validation_rejected }}, msg='{{ validation_fail_msg }}'.
+
+- name: SOC5 Integration | End-to-End Validator Script CIS SCA Mapping (Debian 13.8, Ubuntu 24.04, Ubuntu 26.04)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    validator_script: "{{ playbook_dir }}/../../roles/wazuh_validation/files/validate_wazuh_agent.py"
+    validator_cases:
+      - host: "sim-debian13-8"
+        os_distribution: "Debian"
+        os_version: "13.8"
+        os_major_version: "13"
+        expected_sca: "cis_debian13.yml"
+      - host: "sim-ubuntu24-04"
+        os_distribution: "Ubuntu"
+        os_version: "24.04"
+        os_major_version: "24"
+        expected_sca: "cis_ubuntu24-04.yml"
+      - host: "sim-ubuntu26-04"
+        os_distribution: "Ubuntu"
+        os_version: "26.04"
+        os_major_version: "26"
+        expected_sca: "cis_ubuntu26-04.yml"
+  tasks:
+    - name: Create temporary mock Wazuh ruleset directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: soc5_os_integ_
+      register: mock_base
+
+    - name: Verify validator resolves OS policy mapping cleanly via Ansible --config-b64 payload
+      block:
+        - name: Create mock CIS SCA policy files
+          ansible.builtin.file:
+            path: "{{ mock_base.path }}/ruleset/sca"
+            state: directory
+            mode: "0755"
+
+        - name: Populate stock CIS SCA policy files for Ubuntu 24.04, Ubuntu 26.04, and Debian 13
+          ansible.builtin.copy:
+            content: "policy:\n  id: {{ item }}\n"
+            dest: "{{ mock_base.path }}/ruleset/sca/{{ item }}"
+            mode: "0644"
+          loop:
+            - cis_debian13.yml
+            - cis_ubuntu24-04.yml
+            - cis_ubuntu26-04.yml
+
+        - name: Execute validate_wazuh_agent.py Layer 5 check via Python for each supported OS
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - -c
+              - >-
+                import importlib.util, json, sys;
+                spec = importlib.util.spec_from_file_location('v', sys.argv[1]);
+                mod = importlib.util.module_from_spec(spec);
+                spec.loader.exec_module(mod);
+                cfg = json.loads(sys.argv[2]);
+                checks = mod.check_layer5_telemetry(cfg, True, 'installed_not_enrolled', [], None);
+                print(json.dumps(checks['stock_cis_sca_policy']))
+              - "{{ validator_script }}"
+              - "{{ {'host': item.host, 'os_distribution': item.os_distribution, 'os_version': item.os_version, 'os_major_version': item.os_major_version, 'arch': 'x86_64', 'base_dir': mock_base.path, 'check_telemetry': true, 'require_enrolled': false} | to_json }}"
+          changed_when: false
+          register: validator_case_results
+          loop: "{{ validator_cases }}"
+          loop_control:
+            label: "{{ item.host }}"
+
+        - name: Assert each supported OS resolved and passed its stock CIS SCA policy check
+          ansible.builtin.assert:
+            that:
+              - (item.stdout | from_json).status == 'passed'
+              - (item.stdout | from_json).facts.policy_file == item.item.expected_sca
+            fail_msg: >-
+              Validator Layer 5 CIS SCA mapping failed for {{ item.item.host }}: {{ item.stdout }}
+          loop: "{{ validator_case_results.results }}"
+          loop_control:
+            label: "{{ item.item.host }}"
+      always:
+        - name: Remove temporary mock Wazuh directory
+          ansible.builtin.file:
+            path: "{{ mock_base.path }}"
+            state: absent
