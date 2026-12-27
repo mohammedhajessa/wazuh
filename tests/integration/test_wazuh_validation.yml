@@ -1,0 +1,244 @@
+---
+# SOC5-ANSIBLE — Real Ansible Integration Regression Tests for roles/wazuh_validation
+#
+# Executes validate_wazuh_agent.py end-to-end through Ansible's real
+# `--config-b64` (to_json | b64encode) -> from_json pipeline against isolated
+# temporary mock Wazuh 5.0.0 trees and stub system commands on a private PATH.
+#
+# Strictly safe: makes ZERO changes to any live Wazuh agent or host OS state,
+# and explicitly verifies that validate_wazuh_agent.py is 100% read-only.
+#
+# Usage (from repository root):
+#   ansible-playbook -i tests/integration/inventory.yml tests/integration/test_wazuh_validation.yml
+
+- name: SOC5 Integration | End-to-End 5-Layer Wazuh 5.0.0 Validation Regression Suite
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    validator_script: "{{ playbook_dir }}/../../roles/wazuh_validation/files/validate_wazuh_agent.py"
+    stage_helper: "{{ playbook_dir }}/stage_validation_fixture.py"
+    reference_now_epoch: 1798400000
+    service_start_epoch: 1798399400
+    integration_scenarios:
+      - name: "healthy_ubuntu24"
+        os_dist: "Ubuntu"
+        os_ver: "24.04"
+        os_major: "24"
+        expected_overall: "passed"
+        expected_identity_state: "enrolled_complete"
+        expected_sca_policy: "cis_ubuntu24-04.yml"
+        expected_sca_status: "passed"
+        expected_sca_level: "delivery"
+        expected_lc_status: "passed"
+        expected_lc_level: "delivery"
+        expected_mgr_status: "passed"
+        expected_conn_status: "passed"
+        verify_readonly: true
+      - name: "healthy_ubuntu26"
+        os_dist: "Ubuntu"
+        os_ver: "26.04"
+        os_major: "26"
+        expected_overall: "passed"
+        expected_identity_state: "enrolled_complete"
+        expected_sca_policy: "cis_ubuntu26-04.yml"
+        expected_sca_status: "passed"
+        expected_sca_level: "delivery"
+        expected_lc_status: "passed"
+        expected_lc_level: "delivery"
+        expected_mgr_status: "passed"
+        expected_conn_status: "passed"
+      - name: "healthy_debian13_8"
+        os_dist: "Debian"
+        os_ver: "13.8"
+        os_major: "13"
+        expected_overall: "passed"
+        expected_identity_state: "enrolled_complete"
+        expected_sca_policy: "cis_debian13.yml"
+        expected_sca_status: "passed"
+        expected_sca_level: "delivery"
+        expected_lc_status: "passed"
+        expected_lc_level: "delivery"
+        expected_mgr_status: "passed"
+        expected_conn_status: "passed"
+      - name: "startup_only_never_passes"
+        os_dist: "Debian"
+        os_ver: "13.8"
+        os_major: "13"
+        log_mode: "startup_only"
+        lc_events: 0
+        expected_overall: "passed_with_unavailable"
+        expected_identity_state: "enrolled_complete"
+        expected_sca_policy: "cis_debian13.yml"
+        expected_sca_status: "unavailable"
+        expected_sca_level: "startup"
+        expected_lc_status: "unavailable"
+        expected_lc_level: "startup"
+        expected_mgr_status: "passed"
+        expected_conn_status: "passed"
+      - name: "placeholder_manager_rejected"
+        os_dist: "Ubuntu"
+        os_ver: "26.04"
+        os_major: "26"
+        manager_endpoint: "IP:1517/wazuh-manager/"
+        expected_overall: "failed"
+        expected_identity_state: "enrolled_complete"
+        expected_sca_policy: "cis_ubuntu26-04.yml"
+        expected_sca_status: "passed"
+        expected_sca_level: "delivery"
+        expected_lc_status: "passed"
+        expected_lc_level: "delivery"
+        expected_mgr_status: "failed"
+        expected_conn_status: "passed"
+      - name: "disconnected_agent_safe_check"
+        os_dist: "Debian"
+        os_ver: "13.8"
+        os_major: "13"
+        agent_status: "disconnected"
+        expected_overall: "failed"
+        expected_identity_state: "enrolled_complete"
+        expected_sca_policy: "cis_debian13.yml"
+        expected_sca_status: "unavailable"
+        expected_lc_status: "unavailable"
+        expected_mgr_status: "passed"
+        expected_conn_status: "failed"
+      - name: "inconsistent_identity_safe_check"
+        os_dist: "Ubuntu"
+        os_ver: "24.04"
+        os_major: "24"
+        identity_mode: "missing_anchor"
+        expected_overall: "failed"
+        expected_identity_state: "inconsistent_identity"
+        expected_sca_policy: "cis_ubuntu24-04.yml"
+        expected_sca_status: "unavailable"
+        expected_lc_status: "unavailable"
+        expected_mgr_status: "passed"
+        expected_conn_status: "passed"
+      - name: "disabled_features_and_stale_logs"
+        os_dist: "Debian"
+        os_ver: "13.8"
+        os_major: "13"
+        sca_enabled: "no"
+        include_localfile: false
+        log_mode: "stale_pre_restart"
+        expected_overall: "passed_with_unavailable"
+        expected_identity_state: "enrolled_complete"
+        expected_sca_policy: "cis_debian13.yml"
+        expected_sca_status: "disabled"
+        expected_lc_status: "disabled"
+        expected_fim_status: "unavailable"
+        expected_mgr_status: "passed"
+        expected_conn_status: "passed"
+      - name: "install_only_not_enrolled"
+        os_dist: "Ubuntu"
+        os_ver: "26.04"
+        os_major: "26"
+        identity_mode: "installed_not_enrolled"
+        manager_endpoint: "IP:1517/wazuh-manager/"
+        require_enrolled: false
+        service_active: false
+        expected_overall: "passed"
+        expected_identity_state: "installed_not_enrolled"
+        expected_sca_policy: "cis_ubuntu26-04.yml"
+        expected_sca_status: "not_applicable"
+        expected_lc_status: "not_applicable"
+        expected_mgr_status: "not_applicable"
+        expected_conn_status: "not_applicable"
+  tasks:
+    - name: Create isolated temporary workspace for integration fixtures
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: soc5_val_integ_
+      register: integ_root
+
+    - name: Run all 5-layer validation integration scenarios
+      block:
+        - name: Stage isolated mock Wazuh 5.0.0 fixtures & stub binaries per scenario
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ stage_helper }}"
+              - stage
+              - "{{ integ_root.path }}"
+              - "{{ item | combine({'reference_now_epoch': reference_now_epoch, 'service_start_epoch': service_start_epoch}) | to_json }}"
+          changed_when: false
+          register: staged_scenarios
+          loop: "{{ integration_scenarios }}"
+          loop_control:
+            label: "{{ item.name }}"
+
+        - name: Capture read-only directory digest before validator runs (healthy_ubuntu24)
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ stage_helper }}"
+              - hash
+              - "{{ (staged_scenarios.results[0].stdout | from_json).ossec_dir }}"
+          changed_when: false
+          register: readonly_before
+
+        - name: Execute real validate_wazuh_agent.py via Ansible --config-b64 pipeline for every scenario
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ validator_script }}"
+              - "--config-b64"
+              - "{{ (item.stdout | from_json).cfg | to_json | b64encode }}"
+          environment:
+            PATH: "{{ (item.stdout | from_json).stub_dir }}:{{ lookup('env', 'PATH') }}"
+          changed_when: false
+          register: validator_runs
+          loop: "{{ staged_scenarios.results }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+
+        - name: Verify read-only directory digest is byte-for-byte unchanged after validator runs
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ stage_helper }}"
+              - hash
+              - "{{ (staged_scenarios.results[0].stdout | from_json).ossec_dir }}"
+          changed_when: false
+          register: readonly_after
+
+        - name: Assert validate_wazuh_agent.py made zero filesystem mutations
+          ansible.builtin.assert:
+            that:
+              - readonly_before.stdout == readonly_after.stdout
+            fail_msg: "Read-only violation: mock /var/ossec digest changed during validation!"
+
+        - name: Assert structured 5-layer validation outcomes for all scenarios
+          ansible.builtin.assert:
+            that:
+              - rep.overall_status == sc.expected_overall
+              - rep.identity_state == sc.expected_identity_state
+              - rep.layers.telemetry.checks.stock_cis_sca_policy.facts.policy_file == sc.expected_sca_policy
+              - rep.layers.telemetry.checks.sca_telemetry.status == sc.expected_sca_status
+              - rep.layers.telemetry.checks.logcollector_telemetry.status == sc.expected_lc_status
+              - rep.layers.service.checks.manager_endpoint_configured.status == sc.expected_mgr_status
+              - rep.layers.service.checks.agent_connection.status == sc.expected_conn_status
+              - (sc.expected_sca_level is not defined) or (rep.layers.telemetry.checks.sca_telemetry.facts.evidence_level == sc.expected_sca_level)
+              - (sc.expected_lc_level is not defined) or (rep.layers.telemetry.checks.logcollector_telemetry.facts.evidence_level == sc.expected_lc_level)
+              - (sc.expected_fim_status is not defined) or (rep.layers.telemetry.checks.fim_telemetry.status == sc.expected_fim_status)
+            fail_msg: >-
+              Scenario '{{ sc.name }}' mismatch:
+              overall={{ rep.overall_status }} (exp {{ sc.expected_overall }}),
+              identity={{ rep.identity_state }} (exp {{ sc.expected_identity_state }}),
+              sca={{ rep.layers.telemetry.checks.sca_telemetry }},
+              lc={{ rep.layers.telemetry.checks.logcollector_telemetry }},
+              mgr={{ rep.layers.service.checks.manager_endpoint_configured }},
+              conn={{ rep.layers.service.checks.agent_connection }}.
+          vars:
+            sc: "{{ item.item.item }}"
+            rep: "{{ item.stdout | from_json }}"
+          loop: "{{ validator_runs.results }}"
+          loop_control:
+            label: "{{ item.item.item.name }}"
+      always:
+        - name: Remove isolated temporary integration workspace
+          ansible.builtin.file:
+            path: "{{ integ_root.path }}"
+            state: absent

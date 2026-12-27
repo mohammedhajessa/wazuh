@@ -57,6 +57,49 @@ AGENT_CONF_ERROR_PATTERNS = (
     "Error reading XML file '/var/ossec/etc/shared/agent.conf'",
 )
 
+# Official Wazuh 5.0.0 default ossec-agent.conf uses <endpoint>IP:1517/wazuh-manager/</endpoint>;
+# reject it and other placeholder, wildcard, loopback, or template Manager endpoints.
+PLACEHOLDER_MANAGER_HOSTS = frozenset({
+    "ip",
+    "manager_ip",
+    "manager-ip",
+    "wazuh_manager",
+    "wazuh-manager",
+    "wazuh_manager_ip",
+    "wazuh-manager-ip",
+    "your_manager_ip",
+    "your-manager-ip",
+    "server_ip",
+    "server-ip",
+    "placeholder",
+    "changeme",
+    "change_me",
+    "replace_me",
+    "replace-me",
+    "tbd",
+    "none",
+    "null",
+    "localhost",
+    "0.0.0.0",
+    "::",
+    "127.0.0.1",
+    "::1",
+    "example.com",
+    "example.org",
+    "example.net",
+})
+
+PLACEHOLDER_MANAGER_SUFFIXES = (
+    ".example.com",
+    ".example.org",
+    ".example.net",
+    ".example",
+    ".invalid",
+    ".localhost",
+)
+
+OSSEC_LOG_TS_RE = re.compile(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})\s+(.*)$")
+
 
 def make_check(status: str, detail: str, facts: dict | None = None) -> dict:
     entry = {"status": status, "detail": detail}
@@ -156,7 +199,7 @@ def extract_xml_blocks(xml_text: str) -> list[ET.Element]:
 
 
 def check_section_disabled(xml_texts: list[str], section: str, wodle_name: str | None = None) -> bool | None:
-    """Return True if last matching section sets <disabled>yes</disabled>, False if no, None if absent."""
+    """Return True if last matching section disables the feature (<disabled>yes</disabled> or <enabled>no</enabled>)."""
     result = None
     for text in xml_texts:
         for block in extract_xml_blocks(text):
@@ -175,7 +218,23 @@ def check_section_disabled(xml_texts: list[str], section: str, wodle_name: str |
                         result = True
                     elif val == "no":
                         result = False
+                enabled_el = elem.find("enabled")
+                if enabled_el is not None and enabled_el.text:
+                    val = enabled_el.text.strip().lower()
+                    if val == "no":
+                        result = True
+                    elif val == "yes":
+                        result = False
     return result
+
+
+def has_configured_localfiles(xml_texts: list[str]) -> bool:
+    """Return True if effective config defines at least one <localfile> block."""
+    for text in xml_texts:
+        for block in extract_xml_blocks(text):
+            if any(True for _ in block.iter("localfile")):
+                return True
+    return False
 
 
 def extract_configured_manager_endpoint(ossec_conf_text: str) -> str:
@@ -201,6 +260,192 @@ def extract_configured_manager_endpoint(ossec_conf_text: str) -> str:
                 if el is not None and el.text and el.text.strip():
                     return el.text.strip()
     return ""
+
+
+def extract_endpoint_host(endpoint: str) -> str:
+    """Extract normalized host/IP from `<HOST>[:<PORT>][/<PREFIX>]` or URL-like endpoint."""
+    raw = endpoint.strip()
+    if "://" in raw:
+        raw = raw.split("://", 1)[1]
+    authority = raw.split("/", 1)[0].strip()
+    if not authority:
+        return ""
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end != -1:
+            return authority[1:end].strip()
+        return authority.strip("[]")
+    if authority.count(":") == 1:
+        return authority.split(":", 1)[0].strip()
+    return authority
+
+
+def is_placeholder_manager_endpoint(endpoint: str) -> tuple[bool, str]:
+    """Reject Wazuh 5.0.0 default placeholder (IP:1517/wazuh-manager/) and non-production endpoints."""
+    raw = endpoint.strip()
+    if not raw:
+        return True, "empty endpoint"
+    if any(ch in raw for ch in ("<", ">", "{", "}", "$")) or any(ch.isspace() for ch in raw):
+        return True, "contains unrendered template markers or whitespace"
+    host = extract_endpoint_host(raw).lower()
+    if not host:
+        return True, "missing host portion"
+    if host in PLACEHOLDER_MANAGER_HOSTS:
+        return True, f"placeholder/non-routable host '{host}'"
+    if host.startswith("127."):
+        return True, f"loopback host '{host}'"
+    for suffix in PLACEHOLDER_MANAGER_SUFFIXES:
+        if host.endswith(suffix):
+            return True, f"placeholder/reserved domain suffix '{suffix}'"
+    return False, ""
+
+
+def parse_ossec_log_entries(ossec_log_tail: str | None) -> list[tuple[float | None, str]]:
+    """Parse ossec.log tail lines into (local_epoch_or_None, line) tuples."""
+    if not ossec_log_tail:
+        return []
+    entries: list[tuple[float | None, str]] = []
+    for raw_line in ossec_log_tail.splitlines():
+        m = OSSEC_LOG_TS_RE.match(raw_line)
+        ts: float | None = None
+        if m:
+            try:
+                ts = datetime.datetime.strptime(m.group(1), "%Y/%m/%d %H:%M:%S").timestamp()
+            except ValueError:
+                ts = None
+        entries.append((ts, raw_line))
+    return entries
+
+
+def get_systemd_service_start_epoch(cfg: dict, now_epoch: float) -> float | None:
+    """Return current wazuh-agent.service start epoch (timezone-independent via monotonic clock)."""
+    if cfg.get("service_start_epoch") is not None:
+        return float(cfg["service_start_epoch"])
+    rc, out, _ = run_cmd(["systemctl", "show", "-p", "ActiveEnterTimestampMonotonic", "--value", "wazuh-agent"])
+    if rc != 0:
+        return None
+    val = out.strip()
+    if not val.isdigit():
+        return None
+    mono_usec = int(val)
+    if mono_usec <= 0:
+        return None
+    elapsed = time.monotonic() - (mono_usec / 1_000_000.0)
+    if elapsed < 0:
+        return None
+    return now_epoch - elapsed
+
+
+def split_fresh_and_stale_entries(
+    entries: list[tuple[float | None, str]],
+    daemon_name: str | None,
+    now_epoch: float,
+    max_age_seconds: int,
+    service_start_epoch: float | None,
+) -> tuple[list[str], list[str]]:
+    """Separate current-session fresh log lines from pre-restart or expired stale log lines."""
+    if not entries:
+        return [], []
+
+    session_start_idx = 0
+    if daemon_name:
+        start_re = re.compile(rf"\b{re.escape(daemon_name)}: INFO: Started \(pid: \d+\)\.")
+        for idx, (_, line) in enumerate(entries):
+            if start_re.search(line):
+                session_start_idx = idx
+
+    floors: list[float] = []
+    if service_start_epoch is not None:
+        floors.append(service_start_epoch - 5.0)
+    if max_age_seconds > 0:
+        floors.append(now_epoch - float(max_age_seconds))
+    min_epoch = max(floors) if floors else None
+
+    fresh: list[str] = []
+    stale: list[str] = []
+    for idx, (ts, line) in enumerate(entries):
+        if idx < session_start_idx:
+            stale.append(line)
+        elif ts is not None and min_epoch is not None and ts < min_epoch:
+            stale.append(line)
+        else:
+            fresh.append(line)
+    return fresh, stale
+
+
+def read_logcollector_state(
+    base_dir: str,
+    now_epoch: float,
+    max_age_seconds: int,
+    service_start_epoch: float | None,
+) -> dict:
+    """Read /var/ossec/var/run/wazuh-logcollector.state (JSON) and check freshness."""
+    state_path = os.path.join(base_dir, "var", "run", "wazuh-logcollector.state")
+    info = {
+        "exists": False,
+        "fresh": False,
+        "stale": False,
+        "monitored_locations": 0,
+        "total_events": 0,
+        "total_bytes": 0,
+        "total_drops": 0,
+        "end_utc": "",
+    }
+    if not os.path.isfile(state_path):
+        return info
+    info["exists"] = True
+    raw = read_tail_text(state_path, max_bytes=262144)
+    if not raw:
+        return info
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return info
+
+    section = data.get("global") if isinstance(data, dict) else None
+    if not isinstance(section, dict):
+        return info
+
+    end_str = str(section.get("end", "")).strip()
+    info["end_utc"] = end_str
+    state_epoch: float | None = None
+    if end_str:
+        try:
+            dt = datetime.datetime.strptime(end_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+            state_epoch = dt.timestamp()
+        except ValueError:
+            state_epoch = None
+    if state_epoch is None:
+        try:
+            state_epoch = os.stat(state_path).st_mtime
+        except OSError:
+            state_epoch = None
+
+    floors: list[float] = []
+    if service_start_epoch is not None:
+        floors.append(service_start_epoch - 5.0)
+    if max_age_seconds > 0:
+        floors.append(now_epoch - float(max_age_seconds))
+    min_epoch = max(floors) if floors else None
+
+    if state_epoch is not None and min_epoch is not None and state_epoch < min_epoch:
+        info["stale"] = True
+        info["fresh"] = False
+    else:
+        info["fresh"] = True
+
+    files = section.get("files") or []
+    if isinstance(files, list):
+        info["monitored_locations"] = len(files)
+        for entry in files:
+            if not isinstance(entry, dict):
+                continue
+            info["total_events"] += int(entry.get("events") or 0)
+            info["total_bytes"] += int(entry.get("bytes") or 0)
+            for tgt in entry.get("targets") or []:
+                if isinstance(tgt, dict):
+                    info["total_drops"] += int(tgt.get("drops") or 0)
+    return info
 
 
 def parse_local_internal_options(path: str) -> tuple[bool, dict[str, str]]:
@@ -409,21 +654,40 @@ def check_layer2_identity(cfg: dict, installed: bool) -> tuple[dict, str]:
     return checks, identity_state
 
 
-def check_layer3_service(cfg: dict, installed: bool, identity_state: str, ossec_conf_text: str) -> dict:
+def check_layer3_service(
+    cfg: dict,
+    installed: bool,
+    identity_state: str,
+    ossec_conf_text: str,
+    now_epoch: float | None = None,
+) -> tuple[dict, dict]:
     checks: dict[str, dict] = {}
     base_dir = cfg["base_dir"]
+    now_ts = float(now_epoch) if now_epoch is not None else float(cfg.get("reference_now_epoch", time.time()))
+    service_ctx: dict = {
+        "service_active": False,
+        "daemons_running": set(),
+        "agent_connected": False,
+        "agent_status": "missing",
+        "agent_msg_count": None,
+        "service_start_epoch": None,
+    }
 
     if not installed or (identity_state == "installed_not_enrolled" and not cfg["require_enrolled"]):
         reason = "wazuh-agent is not installed." if not installed else "Host is intentionally un-enrolled (require_enrolled=false)."
         for key in ("systemd_unit", "wazuh_daemons", "agent_connection", "manager_endpoint_configured"):
             checks[key] = make_check("not_applicable", reason)
-        return checks
+        return checks, service_ctx
 
     # 1. systemd unit enabled & active
     act_rc, act_out, _ = run_cmd(["systemctl", "is-active", "wazuh-agent"])
     en_rc, en_out, _ = run_cmd(["systemctl", "is-enabled", "wazuh-agent"])
     active_state = act_out.strip() or f"rc={act_rc}"
     enabled_state = en_out.strip() or f"rc={en_rc}"
+    service_ctx["service_active"] = (act_rc == 0 and active_state == "active")
+    if service_ctx["service_active"]:
+        service_ctx["service_start_epoch"] = get_systemd_service_start_epoch(cfg, now_ts)
+
     if act_rc == 0 and en_rc == 0:
         checks["systemd_unit"] = make_check(
             "passed",
@@ -449,6 +713,7 @@ def check_layer3_service(cfg: dict, installed: bool, identity_state: str, ossec_
                 running.append(d)
             else:
                 not_running.append(d)
+        service_ctx["daemons_running"] = set(running)
         if not not_running:
             checks["wazuh_daemons"] = make_check(
                 "passed",
@@ -464,8 +729,9 @@ def check_layer3_service(cfg: dict, installed: bool, identity_state: str, ossec_
 
     # 3. Bounded-retry read of wazuh-agentd.state for status='connected'
     state_file = cfg["state_file"]
-    retries = max(1, int(cfg["connect_retries"]))
-    delay = max(0, int(cfg["connect_delay"]))
+    agentd_running = service_ctx["service_active"] and ("wazuh-agentd" in service_ctx["daemons_running"])
+    retries = max(1, int(cfg["connect_retries"])) if agentd_running else 1
+    delay = max(0, int(cfg["connect_delay"])) if agentd_running else 0
     parsed_state: dict[str, str] = {}
     state_exists = False
     for attempt in range(retries):
@@ -483,57 +749,96 @@ def check_layer3_service(cfg: dict, installed: bool, identity_state: str, ossec_
             time.sleep(delay)
 
     conn_status = parsed_state.get("status", "missing")
+    msg_count_raw = parsed_state.get("msg_count", "")
+    msg_count: int | None = int(msg_count_raw) if msg_count_raw.isdigit() else None
+    service_ctx["agent_status"] = conn_status
+    service_ctx["agent_msg_count"] = msg_count
+
     conn_facts = {
         "status": conn_status,
         "last_keepalive": parsed_state.get("last_keepalive", ""),
         "last_ack": parsed_state.get("last_ack", ""),
+        "msg_count": msg_count,
+        "agentd_running": agentd_running,
     }
-    if not state_exists:
+    if not agentd_running:
+        service_ctx["agent_connected"] = False
+        checks["agent_connection"] = make_check(
+            "failed",
+            f"wazuh-agentd is not running (service_active={service_ctx['service_active']}); "
+            f"wazuh-agentd.state (status='{conn_status}') cannot prove live Manager connectivity.",
+            conn_facts,
+        )
+    elif not state_exists:
+        service_ctx["agent_connected"] = False
         checks["agent_connection"] = make_check(
             "unavailable",
             f"State file {state_file} does not exist yet.",
             conn_facts,
         )
     elif conn_status == "connected":
+        service_ctx["agent_connected"] = True
         checks["agent_connection"] = make_check(
             "passed",
             "wazuh-agentd reports status='connected' to Wazuh Manager.",
             conn_facts,
         )
     else:
+        service_ctx["agent_connected"] = False
         checks["agent_connection"] = make_check(
             "failed",
             f"wazuh-agentd status is '{conn_status}' (expected 'connected').",
             conn_facts,
         )
 
-    # 4. Configured Manager endpoint present in ossec.conf (no hardcoded address!)
+    # 4. Configured Manager endpoint present and non-placeholder in ossec.conf (no hardcoded address!)
     configured_ep = extract_configured_manager_endpoint(ossec_conf_text)
+    configured_host = extract_endpoint_host(configured_ep)
     expected_mgr = cfg.get("expected_manager_address", "").strip()
+    expected_host = extract_endpoint_host(expected_mgr) if expected_mgr else ""
+    is_placeholder, placeholder_reason = is_placeholder_manager_endpoint(configured_ep)
+
     if not configured_ep:
         checks["manager_endpoint_configured"] = make_check(
             "failed",
             "No Manager endpoint/address found in /var/ossec/etc/ossec.conf.",
         )
-    elif expected_mgr and expected_mgr.lower() != configured_ep.lower().split(":", 1)[0].strip("[]"):
+    elif is_placeholder:
         checks["manager_endpoint_configured"] = make_check(
             "failed",
-            f"Configured ossec.conf endpoint '{configured_ep}' differs from optional expected '{expected_mgr}'.",
-            {"configured_endpoint": configured_ep, "expected_manager_address": expected_mgr},
+            f"Manager endpoint '{configured_ep}' in ossec.conf is a placeholder/invalid endpoint ({placeholder_reason}).",
+            {"configured_endpoint": configured_ep, "configured_host": configured_host, "placeholder_reason": placeholder_reason},
+        )
+    elif expected_host and expected_host.lower() != configured_host.lower():
+        checks["manager_endpoint_configured"] = make_check(
+            "failed",
+            f"Configured ossec.conf endpoint '{configured_ep}' (host '{configured_host}') differs from optional expected '{expected_mgr}'.",
+            {"configured_endpoint": configured_ep, "configured_host": configured_host, "expected_manager_address": expected_mgr},
         )
     else:
         checks["manager_endpoint_configured"] = make_check(
             "passed",
             f"Manager endpoint configured in ossec.conf: '{configured_ep}'.",
-            {"configured_endpoint": configured_ep},
+            {"configured_endpoint": configured_ep, "configured_host": configured_host},
         )
 
-    return checks
+    return checks, service_ctx
 
 
-def check_layer4_config(cfg: dict, installed: bool, ossec_conf_text: str, ossec_log_tail: str | None) -> dict:
+def check_layer4_config(
+    cfg: dict,
+    installed: bool,
+    ossec_conf_text: str,
+    ossec_log_tail: str | None,
+    identity_state: str = "enrolled_complete",
+    service_ctx: dict | None = None,
+    now_epoch: float | None = None,
+) -> dict:
     checks: dict[str, dict] = {}
     base_dir = cfg["base_dir"]
+    now_ts = float(now_epoch) if now_epoch is not None else float(cfg.get("reference_now_epoch", time.time()))
+    max_age = int(cfg.get("telemetry_max_age_seconds", 86400))
+    svc_start = service_ctx.get("service_start_epoch") if service_ctx else cfg.get("service_start_epoch")
 
     if not installed:
         for key in ("daemon_config_tests", "central_agent_conf_sync", "local_internal_options_audit", "deprecated_4x_syntax"):
@@ -568,39 +873,48 @@ def check_layer4_config(cfg: dict, installed: bool, ossec_conf_text: str, ossec_
             {"passed_daemons": passed_daemons, "failed_daemons": failed_daemons},
         )
 
-    # 2. Central agent.conf sync & error check
-    agent_conf_path = os.path.join(base_dir, "etc", "shared", "agent.conf")
-    ac_stat = lstat_info(agent_conf_path)
-    conf_errors = []
-    if ossec_log_tail:
-        for pat in AGENT_CONF_ERROR_PATTERNS:
-            if pat in ossec_log_tail:
-                conf_errors.append(pat)
-
-    if conf_errors:
+    # 2. Central agent.conf sync & fresh error check
+    if identity_state == "installed_not_enrolled" and not cfg.get("require_enrolled", True):
         checks["central_agent_conf_sync"] = make_check(
-            "failed",
-            f"Detected centralized configuration error(s) in ossec.log: {', '.join(conf_errors)}.",
-            {"agent_conf_exists": ac_stat["exists"], "errors": conf_errors},
-        )
-    elif not ac_stat["exists"]:
-        checks["central_agent_conf_sync"] = make_check(
-            "unavailable",
-            "etc/shared/agent.conf is not present yet (no Manager centralized group config synced).",
-            {"agent_conf_exists": False},
-        )
-    elif not ac_stat["isreg"] or ac_stat["islnk"]:
-        checks["central_agent_conf_sync"] = make_check(
-            "failed",
-            "etc/shared/agent.conf exists but is not a regular non-symlink file.",
-            {"agent_conf_exists": True, "isreg": ac_stat["isreg"], "islnk": ac_stat["islnk"]},
+            "not_applicable",
+            "Host is intentionally un-enrolled (require_enrolled=false).",
         )
     else:
-        checks["central_agent_conf_sync"] = make_check(
-            "passed",
-            f"etc/shared/agent.conf present ({ac_stat['size']} bytes) with no parse/rejection errors in ossec.log.",
-            {"agent_conf_exists": True, "size": ac_stat["size"]},
-        )
+        agent_conf_path = os.path.join(base_dir, "etc", "shared", "agent.conf")
+        ac_stat = lstat_info(agent_conf_path)
+        entries = parse_ossec_log_entries(ossec_log_tail)
+        fresh_lines, _ = split_fresh_and_stale_entries(entries, None, now_ts, max_age, svc_start)
+        fresh_text = "\n".join(fresh_lines)
+        conf_errors = []
+        if fresh_text:
+            for pat in AGENT_CONF_ERROR_PATTERNS:
+                if pat in fresh_text:
+                    conf_errors.append(pat)
+
+        if conf_errors:
+            checks["central_agent_conf_sync"] = make_check(
+                "failed",
+                f"Detected centralized configuration error(s) in current ossec.log: {', '.join(conf_errors)}.",
+                {"agent_conf_exists": ac_stat["exists"], "errors": conf_errors},
+            )
+        elif not ac_stat["exists"]:
+            checks["central_agent_conf_sync"] = make_check(
+                "unavailable",
+                "etc/shared/agent.conf is not present yet (no Manager centralized group config synced).",
+                {"agent_conf_exists": False},
+            )
+        elif not ac_stat["isreg"] or ac_stat["islnk"]:
+            checks["central_agent_conf_sync"] = make_check(
+                "failed",
+                "etc/shared/agent.conf exists but is not a regular non-symlink file.",
+                {"agent_conf_exists": True, "isreg": ac_stat["isreg"], "islnk": ac_stat["islnk"]},
+            )
+        else:
+            checks["central_agent_conf_sync"] = make_check(
+                "passed",
+                f"etc/shared/agent.conf present ({ac_stat['size']} bytes) with no parse/rejection errors in current ossec.log.",
+                {"agent_conf_exists": True, "size": ac_stat["size"]},
+            )
 
     # 3. local_internal_options.conf security & optional expected-key audit
     lio_path = os.path.join(base_dir, "etc", "local_internal_options.conf")
@@ -671,17 +985,63 @@ def check_layer4_config(cfg: dict, installed: bool, ossec_conf_text: str, ossec_
     return checks
 
 
-def check_layer5_telemetry(cfg: dict, installed: bool, identity_state: str, xml_texts: list[str], ossec_log_tail: str | None) -> dict:
+def _find_last_match(lines: list[str], patterns: list[str]) -> str | None:
+    """Return the most recent line matching any regex in patterns, or None."""
+    compiled = [re.compile(p) for p in patterns]
+    for line in reversed(lines):
+        for pat in compiled:
+            if pat.search(line):
+                return line.strip()
+    return None
+
+
+def check_layer5_telemetry(
+    cfg: dict,
+    installed: bool,
+    identity_state: str,
+    xml_texts: list[str],
+    ossec_log_tail: str | None,
+    service_ctx: dict | None = None,
+    now_epoch: float | None = None,
+) -> dict:
     checks: dict[str, dict] = {}
     base_dir = cfg["base_dir"]
+    now_ts = float(now_epoch) if now_epoch is not None else float(cfg.get("reference_now_epoch", time.time()))
+    max_age = int(cfg.get("telemetry_max_age_seconds", 86400))
+    require_delivery = bool(cfg.get("require_telemetry_delivery", False))
+
+    if service_ctx is None:
+        service_ctx = {
+            "service_active": True,
+            "daemons_running": set(DAEMONS),
+            "agent_connected": True,
+            "agent_status": "connected",
+            "agent_msg_count": None,
+            "service_start_epoch": cfg.get("service_start_epoch"),
+        }
+
+    svc_active = bool(service_ctx.get("service_active", False))
+    daemons_running = set(service_ctx.get("daemons_running") or set())
+    agent_connected = bool(service_ctx.get("agent_connected", False))
+    agent_msg_count = service_ctx.get("agent_msg_count")
+    svc_start = service_ctx.get("service_start_epoch")
+
+    runtime_keys = (
+        "sca_telemetry",
+        "syscollector_telemetry",
+        "fim_telemetry",
+        "fim_ebpf_whodata",
+        "logcollector_telemetry",
+        "rootcheck_telemetry",
+    )
 
     if not cfg["check_telemetry"]:
-        for key in ("stock_cis_sca_policy", "sca_telemetry", "syscollector_telemetry", "fim_telemetry", "fim_ebpf_whodata", "logcollector_telemetry", "rootcheck_telemetry"):
+        for key in ("stock_cis_sca_policy",) + runtime_keys:
             checks[key] = make_check("disabled", "Telemetry checks disabled by wazuh_validation_check_telemetry=false.")
         return checks
 
     if not installed:
-        for key in ("stock_cis_sca_policy", "sca_telemetry", "syscollector_telemetry", "fim_telemetry", "fim_ebpf_whodata", "logcollector_telemetry", "rootcheck_telemetry"):
+        for key in ("stock_cis_sca_policy",) + runtime_keys:
             checks[key] = make_check("not_applicable", "wazuh-agent is not installed.")
         return checks
 
@@ -714,80 +1074,432 @@ def check_layer5_telemetry(cfg: dict, installed: bool, identity_state: str, xml_
                 {"policy_file": expected_sca},
             )
 
-    if identity_state == "installed_not_enrolled" and not cfg["require_enrolled"]:
-        for key in ("sca_telemetry", "syscollector_telemetry", "fim_telemetry", "fim_ebpf_whodata", "logcollector_telemetry", "rootcheck_telemetry"):
-            checks[key] = make_check("not_applicable", "Host is intentionally un-enrolled (require_enrolled=false).")
+    # Respect enrollment state before trusting any runtime telemetry logs
+    if identity_state == "installed_not_enrolled":
+        reason = (
+            "Host is intentionally un-enrolled (require_enrolled=false)."
+            if not cfg.get("require_enrolled", True)
+            else "Agent is not enrolled (identity_state=installed_not_enrolled); telemetry validation skipped."
+        )
+        for key in runtime_keys:
+            checks[key] = make_check("not_applicable", reason)
         return checks
 
-    if ossec_log_tail is None:
-        for key in ("sca_telemetry", "syscollector_telemetry", "fim_telemetry", "fim_ebpf_whodata", "logcollector_telemetry", "rootcheck_telemetry"):
-            checks[key] = make_check("unavailable", f"Log file {os.path.join(base_dir, 'logs', 'ossec.log')} is not readable yet.")
+    if identity_state != "enrolled_complete":
+        for key in runtime_keys:
+            checks[key] = make_check(
+                "unavailable",
+                f"Telemetry cannot be trusted while agent identity is '{identity_state}'.",
+            )
         return checks
 
-    def eval_module(section: str | None, wodle_name: str | None, pass_patterns: list[str], label: str) -> dict:
+    entries = parse_ossec_log_entries(ossec_log_tail)
+
+    def eval_three_stage_module(
+        *,
+        label: str,
+        owning_daemon: str,
+        section: str | None,
+        wodle_name: str | None,
+        startup_patterns: list[str],
+        runtime_patterns: list[str],
+        delivery_patterns: list[str],
+        disabled_log_patterns: list[str] | None = None,
+        deferred_log_patterns: list[str] | None = None,
+        delivery_from_runtime_when_connected: bool = False,
+    ) -> dict:
+        # 1. Config-disabled check always takes precedence (even if service stopped or old logs exist)
         if section is not None and check_section_disabled(xml_texts, section, wodle_name=wodle_name) is True:
-            return make_check("disabled", f"{label} is explicitly disabled in effective agent configuration.")
-        for pat in pass_patterns:
-            if re.search(pat, ossec_log_tail):
-                return make_check("passed", f"{label} runtime activity observed in ossec.log.")
-        return make_check("unavailable", f"No recent {label} runtime event found in ossec.log tail yet (initial scan may still be pending).")
+            return make_check(
+                "disabled",
+                f"{label} is explicitly disabled in effective agent configuration.",
+                {"owning_daemon": owning_daemon, "config_disabled": True},
+            )
 
-    checks["sca_telemetry"] = eval_module(
-        "sca",
-        None,
-        [r"wazuh-modulesd:sca: INFO: (Evaluation finished|Starting evaluation of policy|Loaded policy)"],
-        "SCA",
-    )
-    checks["syscollector_telemetry"] = eval_module(
-        "wodle",
-        "syscollector",
-        [r"wazuh-modulesd:syscollector: INFO: (Evaluation finished|Starting evaluation|Module started)"],
-        "Syscollector",
-    )
-    checks["fim_telemetry"] = eval_module(
-        "syscheck",
-        None,
-        [r"wazuh-syscheckd: INFO: \((6008|6009|6000|6003)\)"],
-        "FIM (syscheck)",
-    )
+        # 2. Service & owning daemon liveness check (never treat old logs as passed when stopped)
+        daemon_running = svc_active and (owning_daemon in daemons_running)
+        if not daemon_running:
+            return make_check(
+                "unavailable",
+                f"{label} cannot be verified because {owning_daemon} / wazuh-agent.service is not running.",
+                {
+                    "owning_daemon": owning_daemon,
+                    "service_running": False,
+                    "agent_connected": agent_connected,
+                    "freshness": "none",
+                    "evidence_level": "none",
+                    "stages": {"startup": False, "runtime_activity": False, "data_delivery": False},
+                },
+            )
 
-    # FIM eBPF who-data check: only applicable when eBPF who-data is actually configured or logged
-    ebpf_configured = any(re.search(r"<\s*provider\s*>\s*ebpf\s*<\s*/\s*provider\s*>", strip_xml_comments(t), re.I) for t in xml_texts)
-    ebpf_ok = bool(re.search(r"wazuh-syscheckd:.*\(6048\)", ossec_log_tail))
-    ebpf_fallback = bool(re.search(r"wazuh-syscheckd:.*\(6959\)", ossec_log_tail))
-    if ebpf_fallback:
-        checks["fim_ebpf_whodata"] = make_check(
-            "failed",
-            "FIM eBPF who-data healthcheck failed and fell back to audit (log code 6959).",
+        if ossec_log_tail is None:
+            return make_check(
+                "unavailable",
+                f"Log file {os.path.join(base_dir, 'logs', 'ossec.log')} is not readable yet.",
+                {
+                    "owning_daemon": owning_daemon,
+                    "service_running": True,
+                    "agent_connected": agent_connected,
+                    "freshness": "none",
+                    "evidence_level": "none",
+                    "stages": {"startup": False, "runtime_activity": False, "data_delivery": False},
+                },
+            )
+
+        fresh_lines, stale_lines = split_fresh_and_stale_entries(
+            entries, owning_daemon, now_ts, max_age, svc_start
         )
-    elif ebpf_ok:
-        checks["fim_ebpf_whodata"] = make_check(
-            "passed",
-            "FIM eBPF who-data healthcheck succeeded (log code 6048).",
+
+        # 3. Runtime disabled log message in current session
+        if disabled_log_patterns and _find_last_match(fresh_lines, disabled_log_patterns):
+            return make_check(
+                "disabled",
+                f"{label} reported itself disabled in current ossec.log session.",
+                {"owning_daemon": owning_daemon, "service_running": True},
+            )
+
+        startup_ev = _find_last_match(fresh_lines, startup_patterns)
+        runtime_ev = _find_last_match(fresh_lines, runtime_patterns)
+        delivery_ev = _find_last_match(fresh_lines, delivery_patterns) if delivery_patterns else None
+        deferred_ev = _find_last_match(fresh_lines, deferred_log_patterns) if deferred_log_patterns else None
+
+        stale_ev = _find_last_match(
+            stale_lines,
+            delivery_patterns + runtime_patterns + startup_patterns,
         )
-    elif ebpf_configured:
-        checks["fim_ebpf_whodata"] = make_check(
+
+        has_startup = bool(startup_ev or runtime_ev or delivery_ev)
+        has_runtime = bool(runtime_ev or delivery_ev)
+        if delivery_ev is not None:
+            has_delivery = agent_connected
+        elif delivery_from_runtime_when_connected and runtime_ev is not None:
+            has_delivery = agent_connected and (agent_msg_count is None or agent_msg_count > 0)
+        else:
+            has_delivery = False
+
+        facts = {
+            "owning_daemon": owning_daemon,
+            "service_running": True,
+            "agent_connected": agent_connected,
+            "stages": {
+                "startup": has_startup,
+                "runtime_activity": has_runtime,
+                "data_delivery": has_delivery,
+            },
+            "stale_evidence_detected": bool(stale_ev),
+            "sync_deferred": bool(deferred_ev),
+        }
+
+        if has_delivery:
+            facts["freshness"] = "fresh"
+            facts["evidence_level"] = "delivery"
+            return make_check(
+                "passed",
+                f"{label} runtime activity and Manager data delivery verified in current session.",
+                facts,
+            )
+
+        if has_runtime:
+            facts["freshness"] = "fresh"
+            facts["evidence_level"] = "runtime_activity"
+            if not agent_connected:
+                return make_check(
+                    "unavailable",
+                    f"{label} local runtime activity observed, but Manager delivery cannot be confirmed while agent is disconnected.",
+                    facts,
+                )
+            if require_delivery:
+                return make_check(
+                    "unavailable",
+                    f"{label} runtime activity observed in current session, awaiting Manager data delivery confirmation.",
+                    facts,
+                )
+            return make_check(
+                "passed",
+                f"{label} runtime activity observed in current session (Manager data delivery/sync not yet observed).",
+                facts,
+            )
+
+        if has_startup:
+            facts["freshness"] = "fresh"
+            facts["evidence_level"] = "startup"
+            return make_check(
+                "unavailable",
+                f"{label} startup observed, but no runtime collection/scan or data delivery recorded yet (startup alone is not proof of collection or delivery).",
+                facts,
+            )
+
+        if stale_ev:
+            facts["freshness"] = "stale"
+            facts["evidence_level"] = "stale"
+            return make_check(
+                "unavailable",
+                f"Only stale pre-restart or expired {label} log evidence found; no fresh runtime activity in current session.",
+                facts,
+            )
+
+        facts["freshness"] = "none"
+        facts["evidence_level"] = "none"
+        return make_check(
             "unavailable",
-            "FIM eBPF who-data is configured, but log code (6048) has not been observed yet.",
+            f"No {label} runtime activity or delivery evidence found in current ossec.log session yet.",
+            facts,
         )
-    else:
+
+    # SCA — verified against wazuh/wazuh@v5.0.0 src/wazuh_modules/sca/sca_impl/src/sca_impl.cpp
+    checks["sca_telemetry"] = eval_three_stage_module(
+        label="SCA",
+        owning_daemon="wazuh-modulesd",
+        section="sca",
+        wodle_name=None,
+        startup_patterns=[
+            r"wazuh-modulesd:sca: INFO: (Module started|Loaded policy|Policy .* loaded)",
+        ],
+        runtime_patterns=[
+            r"wazuh-modulesd:sca: INFO: (Scan started\.|Scan ended\.|Starting evaluation of policy|Evaluation finished)",
+        ],
+        delivery_patterns=[
+            r"wazuh-modulesd:sca: INFO: (SCA synchronization finished successfully\.|SCA synchronization finished: nothing to send\.|Recovery of index .* completed\.)",
+        ],
+        disabled_log_patterns=[
+            r"wazuh-modulesd:sca: INFO: SCA module is disabled\.",
+        ],
+        deferred_log_patterns=[
+            r"wazuh-modulesd:sca: (INFO|WARNING|ERROR): SCA .* deferred:",
+        ],
+    )
+
+    # Syscollector — verified against wazuh/wazuh@v5.0.0 src/wazuh_modules/syscollector/src/syscollectorImp.cpp
+    checks["syscollector_telemetry"] = eval_three_stage_module(
+        label="Syscollector",
+        owning_daemon="wazuh-modulesd",
+        section="wodle",
+        wodle_name="syscollector",
+        startup_patterns=[
+            r"wazuh-modulesd:syscollector: INFO: Module started\.?",
+        ],
+        runtime_patterns=[
+            r"wazuh-modulesd:syscollector: INFO: (Starting evaluation\.|Evaluation finished\.)",
+        ],
+        delivery_patterns=[
+            r"wazuh-modulesd:syscollector: INFO: (Syscollector synchronization process finished successfully\.|Syscollector synchronization process finished: nothing to send\.|VD first sync completed, metadata marker persisted\.|Syscollector flush completed successfully|Recovery of index .* completed\.)",
+        ],
+        disabled_log_patterns=[
+            r"wazuh-modulesd:syscollector: INFO: All collectors are disabled\.",
+        ],
+        deferred_log_patterns=[
+            r"wazuh-modulesd:syscollector: (INFO|WARNING|ERROR): Syscollector .* deferred",
+        ],
+    )
+
+    # FIM (syscheckd) — verified against wazuh/wazuh@v5.0.0 src/syscheckd/src/run_check.c & information_messages.h
+    checks["fim_telemetry"] = eval_three_stage_module(
+        label="FIM (syscheck)",
+        owning_daemon="wazuh-syscheckd",
+        section="syscheck",
+        wodle_name=None,
+        startup_patterns=[
+            r"wazuh-syscheckd: INFO: (Started \(pid: \d+\)\.|(\(6000\)|\(6003\)|\(6012\)|\(6019\)):)",
+        ],
+        runtime_patterns=[
+            r"wazuh-syscheckd: INFO: \((6008|6009)\):",
+        ],
+        delivery_patterns=[
+            r"wazuh-syscheckd: INFO: (FIM synchronization( requested by agent-info)? finished (successfully\.|: nothing to send\.)|Recovery of index '.*' completed\.)",
+        ],
+        disabled_log_patterns=[
+            r"wazuh-syscheckd: INFO: (\(6001\): File integrity monitoring disabled\.|Syscheck is disabled\.)",
+        ],
+        deferred_log_patterns=[
+            r"wazuh-syscheckd: (INFO|WARNING|ERROR): FIM synchronization.* deferred:",
+        ],
+    )
+
+    # FIM eBPF who-data check: respects syscheck disabled, daemon liveness, and fresh session logs
+    ebpf_configured = any(re.search(r"<\s*provider\s*>\s*ebpf\s*<\s*/\s*provider\s*>", strip_xml_comments(t), re.I) for t in xml_texts)
+    syscheck_disabled = check_section_disabled(xml_texts, "syscheck") is True
+    syscheck_running = svc_active and ("wazuh-syscheckd" in daemons_running)
+    if syscheck_disabled and ebpf_configured:
+        checks["fim_ebpf_whodata"] = make_check(
+            "disabled",
+            "FIM (syscheck) is disabled in effective agent configuration.",
+        )
+    elif not ebpf_configured and not syscheck_running:
         checks["fim_ebpf_whodata"] = make_check(
             "not_applicable",
             "FIM eBPF who-data provider is not configured on this endpoint.",
         )
+    elif not syscheck_running:
+        checks["fim_ebpf_whodata"] = make_check(
+            "unavailable",
+            "FIM eBPF who-data is configured, but wazuh-syscheckd / wazuh-agent.service is not running.",
+        )
+    else:
+        fim_fresh, _ = split_fresh_and_stale_entries(entries, "wazuh-syscheckd", now_ts, max_age, svc_start)
+        ebpf_ok = bool(_find_last_match(fim_fresh, [r"wazuh-syscheckd:.*\(6048\)"]))
+        ebpf_fallback = bool(_find_last_match(fim_fresh, [r"wazuh-syscheckd:.*\(6959\)"]))
+        if ebpf_fallback:
+            checks["fim_ebpf_whodata"] = make_check(
+                "failed",
+                "FIM eBPF who-data healthcheck failed and fell back to audit (log code 6959).",
+            )
+        elif ebpf_ok:
+            checks["fim_ebpf_whodata"] = make_check(
+                "passed",
+                "FIM eBPF who-data healthcheck succeeded in current session (log code 6048).",
+            )
+        elif ebpf_configured:
+            checks["fim_ebpf_whodata"] = make_check(
+                "unavailable",
+                "FIM eBPF who-data is configured, but log code (6048) has not been observed in current session yet.",
+            )
+        else:
+            checks["fim_ebpf_whodata"] = make_check(
+                "not_applicable",
+                "FIM eBPF who-data provider is not configured on this endpoint.",
+            )
 
-    # Logcollector has repeatable <localfile> blocks rather than a single global <disabled> toggle
-    checks["logcollector_telemetry"] = eval_module(
-        None,
-        None,
-        [r"wazuh-logcollector: INFO: \((1950|1957|1960)\)|wazuh-logcollector: INFO: Analyzing (file|journald)"],
-        "Logcollector",
-    )
-    checks["rootcheck_telemetry"] = eval_module(
-        "rootcheck",
-        None,
-        [r"wazuh-syscheckd: INFO: (Starting|Ending) rootcheck scan|rootcheck: INFO:"],
-        "Rootcheck",
+    # Logcollector — verified against wazuh/wazuh@v5.0.0 logcollector.c + state.c
+    # Startup (`Started` / `Startup completed`) is strictly distinguished from actual
+    # event collection (`wazuh-logcollector.state` events/bytes > 0) and Manager delivery.
+    lc_has_localfiles = has_configured_localfiles(xml_texts)
+    lc_running = svc_active and ("wazuh-logcollector" in daemons_running)
+    if xml_texts and not lc_has_localfiles:
+        checks["logcollector_telemetry"] = make_check(
+            "disabled",
+            "No <localfile> inputs are configured in effective agent configuration.",
+            {"owning_daemon": "wazuh-logcollector", "config_disabled": True},
+        )
+    elif not lc_running:
+        checks["logcollector_telemetry"] = make_check(
+            "unavailable",
+            "Logcollector cannot be verified because wazuh-logcollector / wazuh-agent.service is not running.",
+            {
+                "owning_daemon": "wazuh-logcollector",
+                "service_running": False,
+                "agent_connected": agent_connected,
+                "freshness": "none",
+                "evidence_level": "none",
+                "stages": {"startup": False, "runtime_activity": False, "data_delivery": False},
+            },
+        )
+    else:
+        lc_fresh, lc_stale = split_fresh_and_stale_entries(entries, "wazuh-logcollector", now_ts, max_age, svc_start)
+        lc_startup_patterns = [
+            r"wazuh-logcollector: INFO: Started \(pid: \d+\)\.",
+            r"wazuh-logcollector: INFO: Startup completed\.",
+            r"wazuh-logcollector: INFO: \((1950|1951|1952|1957|9203)\):",
+        ]
+        lc_startup_ev = _find_last_match(lc_fresh, lc_startup_patterns)
+        lc_stale_ev = _find_last_match(lc_stale, lc_startup_patterns)
+        lc_state = read_logcollector_state(base_dir, now_ts, max_age, svc_start)
+
+        has_startup = bool(lc_startup_ev) or (lc_state["fresh"] and lc_state["monitored_locations"] > 0)
+        has_runtime = bool(lc_state["fresh"] and (lc_state["total_events"] > 0 or lc_state["total_bytes"] > 0))
+        all_dropped = bool(has_runtime and lc_state["total_events"] > 0 and lc_state["total_drops"] >= lc_state["total_events"])
+        has_delivery = bool(
+            has_runtime
+            and not all_dropped
+            and agent_connected
+            and (agent_msg_count is None or agent_msg_count > 0)
+        )
+        stale_detected = bool(lc_stale_ev) or bool(lc_state["stale"])
+
+        lc_facts = {
+            "owning_daemon": "wazuh-logcollector",
+            "service_running": True,
+            "agent_connected": agent_connected,
+            "stages": {
+                "startup": has_startup,
+                "runtime_activity": has_runtime,
+                "data_delivery": has_delivery,
+            },
+            "state_file_exists": lc_state["exists"],
+            "state_file_fresh": lc_state["fresh"],
+            "monitored_locations": lc_state["monitored_locations"],
+            "total_events": lc_state["total_events"],
+            "total_bytes": lc_state["total_bytes"],
+            "total_drops": lc_state["total_drops"],
+            "stale_evidence_detected": stale_detected,
+        }
+
+        if all_dropped:
+            lc_facts["freshness"] = "fresh"
+            lc_facts["evidence_level"] = "runtime_activity"
+            checks["logcollector_telemetry"] = make_check(
+                "failed",
+                f"Logcollector collected {lc_state['total_events']} event(s) but dropped {lc_state['total_drops']} (100% dropped).",
+                lc_facts,
+            )
+        elif has_delivery:
+            lc_facts["freshness"] = "fresh"
+            lc_facts["evidence_level"] = "delivery"
+            checks["logcollector_telemetry"] = make_check(
+                "passed",
+                f"Logcollector collected {lc_state['total_events']} event(s) ({lc_state['total_bytes']} bytes, {lc_state['total_drops']} drops) with live Manager connection.",
+                lc_facts,
+            )
+        elif has_runtime:
+            lc_facts["freshness"] = "fresh"
+            lc_facts["evidence_level"] = "runtime_activity"
+            if not agent_connected:
+                checks["logcollector_telemetry"] = make_check(
+                    "unavailable",
+                    f"Logcollector collected {lc_state['total_events']} event(s) locally, but Manager delivery cannot be confirmed while agent is disconnected.",
+                    lc_facts,
+                )
+            elif require_delivery:
+                checks["logcollector_telemetry"] = make_check(
+                    "unavailable",
+                    f"Logcollector collected {lc_state['total_events']} event(s), awaiting agent event delivery confirmation (msg_count={agent_msg_count}).",
+                    lc_facts,
+                )
+            else:
+                checks["logcollector_telemetry"] = make_check(
+                    "passed",
+                    f"Logcollector collected {lc_state['total_events']} event(s) ({lc_state['total_bytes']} bytes) in current session (Manager delivery not yet confirmed).",
+                    lc_facts,
+                )
+        elif has_startup:
+            lc_facts["freshness"] = "fresh"
+            lc_facts["evidence_level"] = "startup"
+            checks["logcollector_telemetry"] = make_check(
+                "unavailable",
+                "Logcollector startup completed, but no collected log events observed in fresh wazuh-logcollector.state yet (startup alone is not proof of collection or delivery).",
+                lc_facts,
+            )
+        elif stale_detected:
+            lc_facts["freshness"] = "stale"
+            lc_facts["evidence_level"] = "stale"
+            checks["logcollector_telemetry"] = make_check(
+                "unavailable",
+                "Only stale pre-restart or expired Logcollector evidence found; no fresh collection in current session.",
+                lc_facts,
+            )
+        else:
+            lc_facts["freshness"] = "none"
+            lc_facts["evidence_level"] = "none"
+            checks["logcollector_telemetry"] = make_check(
+                "unavailable",
+                "No Logcollector startup or event collection evidence found in current session yet.",
+                lc_facts,
+            )
+
+    # Rootcheck — verified against wazuh/wazuh@v5.0.0 src/rootcheck/src/run_rk_check.c
+    checks["rootcheck_telemetry"] = eval_three_stage_module(
+        label="Rootcheck",
+        owning_daemon="wazuh-syscheckd",
+        section="rootcheck",
+        wodle_name=None,
+        startup_patterns=[
+            r"wazuh-syscheckd: INFO: Starting rootcheck real-time monitoring\.",
+        ],
+        runtime_patterns=[
+            r"(wazuh-syscheckd|rootcheck): INFO: Starting rootcheck scan\.?",
+        ],
+        delivery_patterns=[
+            r"(wazuh-syscheckd|rootcheck): INFO: Ending rootcheck scan\.?",
+        ],
     )
 
     return checks
@@ -812,6 +1524,7 @@ def summarize_layer(checks: dict[str, dict]) -> str:
 
 def build_report(cfg: dict) -> dict:
     base_dir = cfg["base_dir"]
+    now_epoch = float(cfg.get("reference_now_epoch", time.time()))
     ossec_conf_path = os.path.join(base_dir, "etc", "ossec.conf")
     agent_conf_path = os.path.join(base_dir, "etc", "shared", "agent.conf")
     ossec_log_path = os.path.join(base_dir, "logs", "ossec.log")
@@ -823,9 +1536,25 @@ def build_report(cfg: dict) -> dict:
 
     layer1, installed = check_layer1_package(cfg)
     layer2, identity_state = check_layer2_identity(cfg, installed)
-    layer3 = check_layer3_service(cfg, installed, identity_state, ossec_conf_text)
-    layer4 = check_layer4_config(cfg, installed, ossec_conf_text, ossec_log_tail)
-    layer5 = check_layer5_telemetry(cfg, installed, identity_state, xml_texts, ossec_log_tail)
+    layer3, service_ctx = check_layer3_service(cfg, installed, identity_state, ossec_conf_text, now_epoch=now_epoch)
+    layer4 = check_layer4_config(
+        cfg,
+        installed,
+        ossec_conf_text,
+        ossec_log_tail,
+        identity_state=identity_state,
+        service_ctx=service_ctx,
+        now_epoch=now_epoch,
+    )
+    layer5 = check_layer5_telemetry(
+        cfg,
+        installed,
+        identity_state,
+        xml_texts,
+        ossec_log_tail,
+        service_ctx=service_ctx,
+        now_epoch=now_epoch,
+    )
 
     layers = {
         "package": {"status": summarize_layer(layer1), "checks": layer1},

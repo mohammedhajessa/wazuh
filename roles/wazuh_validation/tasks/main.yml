@@ -30,6 +30,8 @@
       connect_retries: "{{ wazuh_validation_connect_retries | int }}"
       connect_delay: "{{ wazuh_validation_connect_delay | int }}"
       check_telemetry: "{{ wazuh_validation_check_telemetry | bool }}"
+      telemetry_max_age_seconds: "{{ wazuh_validation_telemetry_max_age_seconds | int }}"
+      require_telemetry_delivery: "{{ wazuh_validation_require_telemetry_delivery | bool }}"
       fail_on_unavailable: "{{ wazuh_validation_fail_on_unavailable | bool }}"
 
 - name: Validate | Execute read-only 5-layer Wazuh 5.0.0 validator on endpoint

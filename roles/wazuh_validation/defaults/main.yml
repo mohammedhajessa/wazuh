@@ -31,6 +31,13 @@ wazuh_validation_connect_delay: 2
 # Toggle Layer 5 telemetry checks (when false, Layer 5 checks report status='disabled')
 wazuh_validation_check_telemetry: true
 
+# Maximum age (seconds) for Layer 5 telemetry log/state evidence before treating it as stale
+wazuh_validation_telemetry_max_age_seconds: 86400
+
+# When true, Layer 5 requires confirmed Manager data delivery/sync (not just local scan/collection)
+# Note: startup alone is NEVER treated as proof of collection or delivery regardless of this setting.
+wazuh_validation_require_telemetry_delivery: false
+
 # Failure gates:
 # - fail_on_errors: fails play if any check returns 'failed'
 # - fail_on_unavailable: fails play if any check returns 'unavailable' (keep false for warm-up tolerance)
