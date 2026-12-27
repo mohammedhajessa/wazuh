@@ -1,0 +1,30 @@
+---
+# SOC5-ANSIBLE — Strictly Read-Only 5-Layer Wazuh 5.0.0 Validation Playbook
+#
+# Supports Ubuntu 24.04, Ubuntu 26.04, and Debian 13.
+# Safe to run standalone or after install / configure / feature / tool playbooks.
+#
+# Usage examples:
+#   # Standard 5-layer validation on an enrolled endpoint:
+#   ansible-playbook playbooks/validate.yml --limit lab-ubuntu26-01
+#
+#   # Validate in check mode (identical read-only probes):
+#   ansible-playbook playbooks/validate.yml --limit lab-ubuntu26-01 --check
+#
+#   # Validate an install-only (not yet enrolled) endpoint:
+#   ansible-playbook playbooks/validate.yml --limit lab-ubuntu26-01 -e wazuh_validation_require_enrolled=false
+#
+#   # Strict mode (fail if any telemetry/sync check is still unavailable):
+#   ansible-playbook playbooks/validate.yml --limit lab-ubuntu26-01 -e wazuh_validation_fail_on_unavailable=true
+#
+#   # Export structured JSON report on Controller (under gitignored logs/validation/):
+#   ansible-playbook playbooks/validate.yml --limit lab-ubuntu26-01 -e wazuh_validation_write_report=true
+
+- name: SOC5 | Wazuh 5.0.0 5-Layer Endpoint Validation (Read-Only)
+  hosts: all
+  gather_facts: true
+  become: false
+  roles:
+    - role: wazuh_validation
+      tags:
+        - validate

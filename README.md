@@ -20,10 +20,10 @@ Single-tree Ansible automation project for installing, enrolling, configuring, u
 | `roles/precheck/` & `playbooks/precheck.yml` | **Implemented** | Read-only, `--check`-safe precheck covering OS/arch, Python, sudo, tools, disk, APT sources, 4-file Wazuh identity state, and optional Manager `1517/TCP` |
 | `docs/CONFIGURATION-OWNERSHIP.md` | **Implemented** | Verified Wazuh 5.0.0 Manager vs. Ansible ownership matrix (prerequisite before local config role) |
 | `playbooks/install.yml` (`wazuh_install`, `wazuh_enrollment`) | **Implemented** | Offline DEB transfer + official `v5.0.0` `_gpgbuilder` signature verifier + token-driven `--token-file` enrollment (token = single source of truth) |
+| `playbooks/validate.yml` (`wazuh_validation`) | **Implemented** | Strictly read-only 5-layer validation (package, identity, service/daemons, config/drift, telemetry) distinguishing `passed`, `failed`, `disabled`, `not_applicable`, and `unavailable` |
 | `playbooks/configure.yml` (`wazuh_local_config`) | Next | Scoped local-only settings per `docs/CONFIGURATION-OWNERSHIP.md` with staged validation + backup/rollback |
 | `playbooks/features.yml` | Planned | Modular optional agent-side feature roles (only when Manager cannot own them centrally) |
 | `playbooks/tools.yml` | Planned | Modular external tool roles (add/update/remove lifecycle using existing Nexus APT) |
-| `playbooks/validate.yml` (`wazuh_validation`) | Planned | Bounded-retry verification of package, 4-file identity, service, connection, and telemetry |
 | `playbooks/site.yml` | Planned | End-to-end orchestration playbook composing the modular lifecycle playbooks |
 
 ---
@@ -38,7 +38,7 @@ playbooks/
 ├── configure.yml     # [NEXT] Scoped local configuration add/update/remove
 ├── features.yml      # [PLANNED] Modular local feature add/update/remove
 ├── tools.yml         # [PLANNED] Modular external tool add/update/remove
-└── validate.yml      # [PLANNED] End-to-end post-change & drift validation
+└── validate.yml      # [IMPLEMENTED] Read-only 5-layer post-change & drift validation
 ```
 
 ---
@@ -80,11 +80,21 @@ No separate `wazuh_manager_address` is required — `roles/wazuh_enrollment` ext
 ```bash
 # Enroll ONLY on an already-installed host
 ansible-playbook playbooks/install.yml --limit lab-ubuntu26-01 --tags precheck,enroll \
-  -e wazuh_enrollment_token_file=/root/enroll.tok
+  -e wazuh_enrollment_token_file=/home/wazuh5/wazuh/certs/enroll.tok
 
 # Or run full install + enrollment in one command
 ansible-playbook playbooks/install.yml --limit lab-ubuntu26-01 \
-  -e wazuh_enrollment_token_file=/root/enroll.tok
+  -e wazuh_enrollment_token_file=/home/wazuh5/wazuh/certs/enroll.tok
+```
+
+### 5. Run Strictly Read-Only 5-Layer Validation
+
+```bash
+# Standard 5-layer validation (package, identity, service/daemons, config/drift, telemetry)
+ansible-playbook playbooks/validate.yml --limit lab-ubuntu26-01
+
+# Optional: export per-host JSON report on Controller (logs/validation/ is gitignored)
+ansible-playbook playbooks/validate.yml --limit lab-ubuntu26-01 -e wazuh_validation_write_report=true
 ```
 
 ---
