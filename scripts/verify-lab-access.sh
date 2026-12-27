@@ -111,6 +111,18 @@ if [[ "${SOC5_VERIFY_LIB_ONLY:-0}" == "1" ]]; then
   return 0 2>/dev/null || exit 0
 fi
 
+TMP_WORK_DIR="$(mktemp -d)"
+chmod 700 "${TMP_WORK_DIR}"
+EPHEMERAL_AGENT_PID=""
+
+cleanup() {
+  if [[ -n "${EPHEMERAL_AGENT_PID}" ]]; then
+    kill "${EPHEMERAL_AGENT_PID}" 2>/dev/null || true
+  fi
+  rm -rf "${TMP_WORK_DIR}"
+}
+trap cleanup EXIT
+
 TARGET_ADDR="$(resolve_target_addr)"
 CERT_ONLY_ALGOS="$(discover_cert_only_algorithms)"
 
@@ -118,7 +130,6 @@ echo "=== [SOC5] Step 1/5: Inspect SSH user certificate & supported client certi
 echo "Target: ${TARGET_HOST_ALIAS} (${SSH_USER}@${TARGET_ADDR})"
 echo "Client certificate-only PubkeyAcceptedAlgorithms: ${CERT_ONLY_ALGOS}"
 
-AUTH_SSH_ARGS=()
 if [[ "${SSH_USE_AGENT,,}" == "true" ]]; then
   if [[ -z "${SSH_AUTH_SOCK:-}" ]]; then
     echo "ERROR: SOC5_SSH_USE_AGENT=true but SSH_AUTH_SOCK is not set." >&2
@@ -162,17 +173,29 @@ else
   fi
 
   echo "Detected user certificate algorithm: ${CERT_DECLARED_ALGO}"
-  printf '%s\n' "${CERT_INFO}" | grep -E 'Type:|Key ID:|Signing CA:|Valid:|Principals:'
+  printf '%s\n' "${CERT_INFO}" | awk '/Type:|Key ID:|Signing CA:|Valid:/ {print} /Principals:/ {p=1; print; next} p && /^[[:space:]]+[A-Za-z0-9._-]+$/ {print; next} {p=0}'
 
-  AUTH_SSH_ARGS+=(
-    -o "IdentitiesOnly=yes"
-    -i "${SSH_KEY}"
-    -o "CertificateFile=${SSH_CERT}"
-  )
+  # OpenSSH removes file-based plain private keys from its identity list when PubkeyAcceptedAlgorithms
+  # restricts to certificate-only algorithms, preventing CertificateFile signing on disk.
+  # Loading ONLY the provided key + certificate into an isolated ephemeral ssh-agent (killed on EXIT)
+  # preserves strict certificate-only PubkeyAcceptedAlgorithms enforcement while allowing OpenSSH
+  # to sign the accepted certificate cleanly via the agent.
+  ln -s "$(realpath "${SSH_KEY}")" "${TMP_WORK_DIR}/identity"
+  ln -s "$(realpath "${SSH_CERT}")" "${TMP_WORK_DIR}/identity-cert.pub"
+
+  eval "$(ssh-agent -s -a "${TMP_WORK_DIR}/agent.sock")" >/dev/null
+  EPHEMERAL_AGENT_PID="${SSH_AGENT_PID}"
+  ssh-add "${TMP_WORK_DIR}/identity"
+
+  if ! ssh-add -L | grep -Eq -- '-cert-v[0-9]+@'; then
+    echo "ERROR: Ephemeral ssh-agent did not load the certificate paired with ${SSH_KEY}." >&2
+    exit 1
+  fi
 fi
 
 # Strict, fresh, certificate-only SSH options:
 # - ControlMaster/ControlPath/ControlPersist disabled -> forces a fresh handshake.
+# - IdentityFile=none ensures only the isolated agent (containing only the verified cert) is used.
 # - PubkeyAcceptedAlgorithms restricted dynamically to *-cert-v*@* -> blocks regular public key fallback.
 # - Password, keyboard-interactive, GSSAPI, and hostbased auth disabled.
 # - StrictHostKeyChecking=yes preserves independent SSH host identity verification.
@@ -180,6 +203,8 @@ CERT_SSH_OPTS=(
   -o "ControlMaster=no"
   -o "ControlPath=none"
   -o "ControlPersist=no"
+  -o "IdentityFile=none"
+  -o "IdentitiesOnly=no"
   -o "PreferredAuthentications=publickey"
   -o "PubkeyAuthentication=yes"
   -o "PubkeyAcceptedAlgorithms=${CERT_ONLY_ALGOS}"
@@ -189,18 +214,16 @@ CERT_SSH_OPTS=(
   -o "HostbasedAuthentication=no"
   -o "StrictHostKeyChecking=yes"
   -o "UserKnownHostsFile=${KNOWN_HOSTS}"
-  "${AUTH_SSH_ARGS[@]}"
 )
 
 echo ""
 echo "=== [SOC5] Step 2/5: Verify fresh certificate-only SSH login & remote Python runtime ==="
-SSH_DEBUG_LOG="$(mktemp)"
-SSH_STDOUT_LOG="$(mktemp)"
-trap 'rm -f "${SSH_DEBUG_LOG}" "${SSH_STDOUT_LOG}"' EXIT
+SSH_DEBUG_LOG="${TMP_WORK_DIR}/ssh_debug.log"
+SSH_STDOUT_LOG="${TMP_WORK_DIR}/ssh_stdout.log"
 
 set +e
 ssh -vvv \
-  -o "BatchMode=no" \
+  -o "BatchMode=yes" \
   "${CERT_SSH_OPTS[@]}" \
   "${SSH_USER}@${TARGET_ADDR}" \
   "echo \"REMOTE_ID=\$(id)\"; python3 -c 'import sys; print(f\"REMOTE_PYTHON={sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\"); sys.exit(0 if sys.version_info >= (${MIN_PYTHON_MAJOR}, ${MIN_PYTHON_MINOR}) else 1)'" \
@@ -213,7 +236,7 @@ if [[ "${SSH_RC}" -ne 0 ]]; then
   echo "--- Remote stdout ---" >&2
   cat "${SSH_STDOUT_LOG}" >&2
   echo "--- Relevant SSH debug lines ---" >&2
-  grep -iE 'cert|accept|reject|skipping|authenticat|permission denied|host key|expired|invalid' "${SSH_DEBUG_LOG}" | tail -n 25 >&2 || true
+  grep -iE 'cert|accept|reject|skipping|authenticat|permission denied|host key|expired|invalid|bad permissions' "${SSH_DEBUG_LOG}" | tail -n 25 >&2 || true
   exit 1
 fi
 
