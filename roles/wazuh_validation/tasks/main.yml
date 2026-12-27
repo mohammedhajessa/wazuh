@@ -8,17 +8,44 @@
 # - Produces structured per-host fact `wazuh_validation_report` distinguishing:
 #   passed | failed | disabled | not_applicable | unavailable.
 
+- name: Validate | Resolve effective OS match version (major version for Debian, exact version for Ubuntu)
+  ansible.builtin.set_fact:
+    wazuh_validation_os_match_version: "{{ (ansible_facts['distribution_major_version'] | string) if (ansible_facts['distribution'] == 'Debian') else (ansible_facts['distribution_version'] | string) }}"
+
 - name: Validate | Verify endpoint OS is within supported SOC5 platforms
   ansible.builtin.assert:
     that:
       - ansible_facts['distribution'] in wazuh_validation_supported_os
-      - ansible_facts['distribution_version'] in wazuh_validation_supported_os[ansible_facts['distribution']]
+      - wazuh_validation_os_match_version in wazuh_validation_supported_os[ansible_facts['distribution']]
     fail_msg: >-
       Unsupported OS for wazuh_validation on {{ inventory_hostname }}:
-      {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}.
+      {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}
+      (matched version '{{ wazuh_validation_os_match_version }}').
+      Supported: {{ wazuh_validation_supported_os }}.
     success_msg: >-
       Target OS supported for 5-layer validation:
       {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }} ({{ ansible_facts['architecture'] }}).
+
+- name: Validate | Verify host matches its inventory OS group classification
+  ansible.builtin.assert:
+    that:
+      - not (soc5_expected_os_major_version is defined and soc5_expected_os_version is defined)
+      - ansible_facts['distribution'] == soc5_expected_os_distribution
+      - >-
+        (ansible_facts['distribution_major_version'] | string == soc5_expected_os_major_version | string)
+        if (soc5_expected_os_major_version is defined)
+        else (wazuh_validation_os_match_version == soc5_expected_os_version | string)
+    fail_msg: >-
+      Inventory OS group mismatch on {{ inventory_hostname }}:
+      expected {{ soc5_expected_os_distribution }}
+      {{ soc5_expected_os_major_version | default(soc5_expected_os_version) }},
+      detected {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}
+      (major {{ ansible_facts['distribution_major_version'] }}).
+    success_msg: >-
+      Inventory OS group matches detected OS ({{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}).
+  when:
+    - soc5_expected_os_distribution is defined
+    - soc5_expected_os_major_version is defined or soc5_expected_os_version is defined
 
 - name: Validate | Build non-secret 5-layer validation parameter payload
   ansible.builtin.set_fact:
@@ -26,6 +53,7 @@
       host: "{{ inventory_hostname }}"
       os_distribution: "{{ ansible_facts['distribution'] }}"
       os_version: "{{ ansible_facts['distribution_version'] }}"
+      os_major_version: "{{ ansible_facts['distribution_major_version'] }}"
       arch: "{{ ansible_facts['architecture'] }}"
       base_dir: "{{ wazuh_agent_base_dir }}"
       state_file: "{{ wazuh_agent_state_file }}"

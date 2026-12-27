@@ -8,15 +8,20 @@
 #   disk space, existing Nexus APT configuration, Wazuh 5.0.0 4-file identity state,
 #   and optional Wazuh Manager 1517/TCP reachability.
 
+- name: Precheck | Resolve effective OS match version (major version for Debian, exact version for Ubuntu)
+  ansible.builtin.set_fact:
+    precheck_os_match_version: "{{ (ansible_facts['distribution_major_version'] | string) if (ansible_facts['distribution'] == 'Debian') else (ansible_facts['distribution_version'] | string) }}"
+
 - name: Precheck | Verify supported operating system and architecture
   ansible.builtin.assert:
     that:
       - ansible_facts['distribution'] in precheck_supported_os
-      - ansible_facts['distribution_version'] in precheck_supported_os[ansible_facts['distribution']]
+      - precheck_os_match_version in precheck_supported_os[ansible_facts['distribution']]
       - ansible_facts['architecture'] in precheck_supported_architectures
     fail_msg: >-
       Unsupported platform: {{ ansible_facts['distribution'] }}
-      {{ ansible_facts['distribution_version'] }} ({{ ansible_facts['architecture'] }}).
+      {{ ansible_facts['distribution_version'] }}
+      (matched version '{{ precheck_os_match_version }}', arch {{ ansible_facts['architecture'] }}).
       Supported: {{ precheck_supported_os }} / {{ precheck_supported_architectures }}.
     success_msg: >-
       Platform supported: {{ ansible_facts['distribution'] }}
@@ -25,17 +30,23 @@
 - name: Precheck | Verify host matches its inventory OS group classification
   ansible.builtin.assert:
     that:
+      - not (soc5_expected_os_major_version is defined and soc5_expected_os_version is defined)
       - ansible_facts['distribution'] == soc5_expected_os_distribution
-      - ansible_facts['distribution_version'] == soc5_expected_os_version
+      - >-
+        (ansible_facts['distribution_major_version'] | string == soc5_expected_os_major_version | string)
+        if (soc5_expected_os_major_version is defined)
+        else (precheck_os_match_version == soc5_expected_os_version | string)
     fail_msg: >-
       Inventory OS group mismatch on {{ inventory_hostname }}:
-      expected {{ soc5_expected_os_distribution }} {{ soc5_expected_os_version }},
-      detected {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}.
+      expected {{ soc5_expected_os_distribution }}
+      {{ soc5_expected_os_major_version | default(soc5_expected_os_version) }},
+      detected {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}
+      (major {{ ansible_facts['distribution_major_version'] }}).
     success_msg: >-
-      Inventory OS group matches detected OS ({{ soc5_expected_os_distribution }} {{ soc5_expected_os_version }}).
+      Inventory OS group matches detected OS ({{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}).
   when:
     - soc5_expected_os_distribution is defined
-    - soc5_expected_os_version is defined
+    - soc5_expected_os_major_version is defined or soc5_expected_os_version is defined
 
 - name: Precheck | Verify Python runtime version meets Ansible and Wazuh verifier minimums
   ansible.builtin.assert:

@@ -65,6 +65,27 @@ def make_check(status: str, detail: str, facts: dict | None = None) -> dict:
     return entry
 
 
+def resolve_os_match_version(
+    os_distribution: str,
+    os_version: str,
+    os_major_version: str | None = None,
+) -> str:
+    """Resolve the OS version token used for SOC5 policy matching.
+
+    - Debian: matches on distribution_major_version so all 13.x point releases
+      (e.g. 13.0, 13.8) resolve to '13'.
+    - Ubuntu (and other distros): retains exact distribution_version matching
+      (e.g. '24.04', '26.04').
+    """
+    if os_distribution == "Debian":
+        major = str(os_major_version).strip() if os_major_version is not None else ""
+        if major:
+            return major
+        version_str = str(os_version).strip() if os_version is not None else ""
+        return version_str.split(".", 1)[0] if version_str else ""
+    return str(os_version).strip() if os_version is not None else ""
+
+
 def run_cmd(argv: list[str], timeout: int = 15) -> tuple[int, str, str]:
     try:
         proc = subprocess.run(
@@ -665,12 +686,17 @@ def check_layer5_telemetry(cfg: dict, installed: bool, identity_state: str, xml_
         return checks
 
     # 1. OS-appropriate stock CIS SCA policy present in /var/ossec/ruleset/sca/
-    os_key = (cfg["os_distribution"], cfg["os_version"])
+    matched_os_version = resolve_os_match_version(
+        cfg["os_distribution"],
+        cfg["os_version"],
+        cfg.get("os_major_version"),
+    )
+    os_key = (cfg["os_distribution"], matched_os_version)
     expected_sca = STOCK_CIS_SCA_MAP.get(os_key)
     if not expected_sca:
         checks["stock_cis_sca_policy"] = make_check(
             "not_applicable",
-            f"No stock CIS SCA policy mapping defined for {os_key[0]} {os_key[1]}.",
+            f"No stock CIS SCA policy mapping defined for {cfg['os_distribution']} {cfg['os_version']} (matched '{matched_os_version}').",
         )
     else:
         sca_path = os.path.join(base_dir, "ruleset", "sca", expected_sca)

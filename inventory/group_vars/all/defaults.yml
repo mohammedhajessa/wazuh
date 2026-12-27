@@ -7,7 +7,9 @@
 #   and environment (staging.yml / production.yml) own strictly disjoint variable
 #   namespaces to prevent accidental group-precedence collisions.
 
-# Supported target platforms for SOC5
+# Supported target platforms for SOC5:
+# - Ubuntu: matched strictly against ansible_facts['distribution_version'] (24.04, 26.04)
+# - Debian: matched against ansible_facts['distribution_major_version'] (all 13.x releases)
 soc5_supported_os:
   Ubuntu:
     - "24.04"
