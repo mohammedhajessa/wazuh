@@ -7,6 +7,7 @@
 *-cert.pub
 *.tok
 *token*
+!roles/wazuh_enrollment/files/parse_token_description.py
 *secret*
 *vault*
 .vault_pass
