@@ -126,9 +126,10 @@
   failed_when: false
   register: precheck_wazuh_pkg
 
-- name: Precheck | Inspect all 4 Wazuh 5.0.0 agent identity files (stat only, never prints secrets)
+- name: Precheck | Inspect all 4 Wazuh 5.0.0 agent identity files (stat only, follow=false, never prints secrets)
   ansible.builtin.stat:
     path: "{{ item.value }}"
+    follow: false
   loop: "{{ wazuh_agent_identity_files | dict2items }}"
   loop_control:
     label: "{{ item.key }}"
@@ -136,7 +137,7 @@
   check_mode: false
   register: precheck_identity_stats
 
-- name: Precheck | Check PEM certificate header in root-ca.pem if present
+- name: Precheck | Check PEM certificate header in root-ca.pem if present as regular non-symlink file
   ansible.builtin.command:
     argv:
       - grep
@@ -149,8 +150,10 @@
   failed_when: false
   no_log: true
   register: precheck_root_ca_pem_check
-  when: >-
-    (precheck_identity_stats.results | selectattr('item.key', 'equalto', 'root_ca') | first).stat.exists | default(false)
+  when:
+    - (precheck_identity_stats.results | selectattr('item.key', 'equalto', 'root_ca') | first).stat.exists | default(false)
+    - (precheck_identity_stats.results | selectattr('item.key', 'equalto', 'root_ca') | first).stat.isreg | default(false)
+    - not ((precheck_identity_stats.results | selectattr('item.key', 'equalto', 'root_ca') | first).stat.islnk | default(false))
 
 - name: Precheck | Read wazuh-agentd.state connection status if present
   ansible.builtin.command:
@@ -177,31 +180,56 @@
 
 - name: Precheck | Derive deterministic endpoint lifecycle state
   ansible.builtin.set_fact:
-    precheck_id_client_keys_valid: "{{ (precheck_id_map.client_keys.exists | default(false)) and ((precheck_id_map.client_keys.size | default(0)) > 0) }}"
+    precheck_id_client_keys_uninitialized: >-
+      {{ (not (precheck_id_map.client_keys.exists | default(false)))
+         or ((precheck_id_map.client_keys.exists | default(false))
+             and (precheck_id_map.client_keys.isreg | default(false))
+             and (not (precheck_id_map.client_keys.islnk | default(false)))
+             and ((precheck_id_map.client_keys.size | default(-1)) == 0)) }}
+    precheck_id_other_three_absent: >-
+      {{ (not (precheck_id_map.root_ca.exists | default(false)))
+         and (not (precheck_id_map.anchor_committed.exists | default(false)))
+         and (not (precheck_id_map.reenroll_secret.exists | default(false))) }}
+    precheck_id_all_four_absent: >-
+      {{ (not (precheck_id_map.client_keys.exists | default(false)))
+         and (not (precheck_id_map.root_ca.exists | default(false)))
+         and (not (precheck_id_map.anchor_committed.exists | default(false)))
+         and (not (precheck_id_map.reenroll_secret.exists | default(false))) }}
+    precheck_id_client_keys_valid: >-
+      {{ (precheck_id_map.client_keys.exists | default(false))
+         and (precheck_id_map.client_keys.isreg | default(false))
+         and (not (precheck_id_map.client_keys.islnk | default(false)))
+         and ((precheck_id_map.client_keys.size | default(0)) > 0) }}
     precheck_id_root_ca_valid: >-
       {{ (precheck_id_map.root_ca.exists | default(false))
+         and (precheck_id_map.root_ca.isreg | default(false))
+         and (not (precheck_id_map.root_ca.islnk | default(false)))
          and ((precheck_id_map.root_ca.size | default(0)) > 0)
          and ((precheck_root_ca_pem_check.rc | default(1)) == 0) }}
-    precheck_id_anchor_exists: "{{ precheck_id_map.anchor_committed.exists | default(false) }}"
-    precheck_id_reenroll_valid: "{{ (precheck_id_map.reenroll_secret.exists | default(false)) and ((precheck_id_map.reenroll_secret.size | default(0)) > 0) }}"
+    precheck_id_anchor_valid: >-
+      {{ (precheck_id_map.anchor_committed.exists | default(false))
+         and (precheck_id_map.anchor_committed.isreg | default(false))
+         and (not (precheck_id_map.anchor_committed.islnk | default(false))) }}
+    precheck_id_reenroll_valid: >-
+      {{ (precheck_id_map.reenroll_secret.exists | default(false))
+         and (precheck_id_map.reenroll_secret.isreg | default(false))
+         and (not (precheck_id_map.reenroll_secret.islnk | default(false)))
+         and ((precheck_id_map.reenroll_secret.size | default(0)) > 0) }}
     precheck_id_reenroll_mode: "{{ precheck_id_map.reenroll_secret.mode | default('absent') }}"
-    precheck_id_any_present: >-
-      {{ (precheck_id_map.client_keys.exists | default(false))
-         or (precheck_id_map.root_ca.exists | default(false))
-         or (precheck_id_map.anchor_committed.exists | default(false))
-         or (precheck_id_map.reenroll_secret.exists | default(false)) }}
 
 - name: Precheck | Compute overall agent identity state
   ansible.builtin.set_fact:
     precheck_identity_state: >-
-      {%- if not precheck_wazuh_installed and not precheck_id_any_present -%}
+      {%- if (not precheck_wazuh_installed) and precheck_id_all_four_absent -%}
         clean_not_installed
-      {%- elif precheck_wazuh_installed and not precheck_id_any_present -%}
+      {%- elif precheck_wazuh_installed
+               and precheck_id_client_keys_uninitialized
+               and precheck_id_other_three_absent -%}
         installed_not_enrolled
       {%- elif precheck_wazuh_installed
                and precheck_id_client_keys_valid
                and precheck_id_root_ca_valid
-               and precheck_id_anchor_exists
+               and precheck_id_anchor_valid
                and precheck_id_reenroll_valid -%}
         enrolled_complete
       {%- else -%}
@@ -214,10 +242,10 @@
       Partial or inconsistent Wazuh 5.0.0 identity state on {{ inventory_hostname }}!
       Stopping for manual investigation (automatic re-enrollment is prohibited).
       installed={{ precheck_wazuh_installed }} (version={{ precheck_wazuh_installed_version }}),
-      client_keys_valid={{ precheck_id_client_keys_valid }},
-      root_ca_valid={{ precheck_id_root_ca_valid }},
-      anchor_committed={{ precheck_id_anchor_exists }},
-      reenroll_secret_valid={{ precheck_id_reenroll_valid }} (mode={{ precheck_id_reenroll_mode }}).
+      client_keys(exists={{ precheck_id_map.client_keys.exists | default(false) }}, isreg={{ precheck_id_map.client_keys.isreg | default(false) }}, islnk={{ precheck_id_map.client_keys.islnk | default(false) }}, size={{ precheck_id_map.client_keys.size | default('n/a') }}),
+      root_ca(exists={{ precheck_id_map.root_ca.exists | default(false) }}, isreg={{ precheck_id_map.root_ca.isreg | default(false) }}, islnk={{ precheck_id_map.root_ca.islnk | default(false) }}, valid={{ precheck_id_root_ca_valid }}),
+      anchor_committed(exists={{ precheck_id_map.anchor_committed.exists | default(false) }}, isreg={{ precheck_id_map.anchor_committed.isreg | default(false) }}, islnk={{ precheck_id_map.anchor_committed.islnk | default(false) }}),
+      reenroll_secret(exists={{ precheck_id_map.reenroll_secret.exists | default(false) }}, isreg={{ precheck_id_map.reenroll_secret.isreg | default(false) }}, islnk={{ precheck_id_map.reenroll_secret.islnk | default(false) }}, size={{ precheck_id_map.reenroll_secret.size | default('n/a') }}, mode={{ precheck_id_reenroll_mode }}).
   when:
     - precheck_fail_on_inconsistent_identity | bool
     - precheck_identity_state == 'inconsistent_identity'

@@ -1,4 +1,5 @@
 # Secrets, SSH keys, certificates, and Wazuh tokens must NEVER be committed.
+/certs/
 *.key
 *.pem
 *.crt
@@ -19,10 +20,10 @@ inventory/host_vars/*.local.yml
 .env
 .env.*
 
-# Vendor binaries (downloaded/verified locally on Controller, not stored in Git)
-packages/wazuh/*/*/*.deb
-packages/wazuh/*/*/*.rpm
-packages/wazuh/*/*/*.wpk
+# Locally staged vendor artifacts (downloaded/verified locally on Controller, not stored in Git)
+packages/wazuh/*/*/*
+!packages/wazuh/*/*/.gitkeep
+packages/wazuh/*/verification/GPG-KEY-WAZUH
 
 # Runtime logs, retries, and caches
 logs/

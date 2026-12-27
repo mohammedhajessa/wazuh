@@ -28,9 +28,10 @@
       {{ wazuh_agent_base_dir }}/bin/wazuh-agent-auth was not found on {{ inventory_hostname }}.
       Run roles/wazuh_install before roles/wazuh_enrollment.
 
-- name: Enroll | Inspect all 4 Wazuh 5.0.0 identity files (stat only, never prints secrets)
+- name: Enroll | Inspect all 4 Wazuh 5.0.0 identity files (stat only, follow=false, never prints secrets)
   ansible.builtin.stat:
     path: "{{ item.value }}"
+    follow: false
   loop: "{{ wazuh_agent_identity_files | dict2items }}"
   loop_control:
     label: "{{ item.key }}"
@@ -38,7 +39,7 @@
   check_mode: false
   register: wazuh_enroll_identity_stats
 
-- name: Enroll | Check PEM certificate header in root-ca.pem if present
+- name: Enroll | Check PEM certificate header in root-ca.pem if present as regular non-symlink file
   ansible.builtin.command:
     argv:
       - grep
@@ -51,8 +52,10 @@
   failed_when: false
   no_log: true
   register: wazuh_enroll_root_ca_pem
-  when: >-
-    (wazuh_enroll_identity_stats.results | selectattr('item.key', 'equalto', 'root_ca') | first).stat.exists | default(false)
+  when:
+    - (wazuh_enroll_identity_stats.results | selectattr('item.key', 'equalto', 'root_ca') | first).stat.exists | default(false)
+    - (wazuh_enroll_identity_stats.results | selectattr('item.key', 'equalto', 'root_ca') | first).stat.isreg | default(false)
+    - not ((wazuh_enroll_identity_stats.results | selectattr('item.key', 'equalto', 'root_ca') | first).stat.islnk | default(false))
 
 - name: Enroll | Classify current 4-file Wazuh 5.0.0 identity state
   ansible.builtin.set_fact:
@@ -62,27 +65,45 @@
 
 - name: Enroll | Evaluate individual identity file validity
   ansible.builtin.set_fact:
-    wazuh_enroll_ck_valid: "{{ (wazuh_enroll_id_map.client_keys.exists | default(false)) and ((wazuh_enroll_id_map.client_keys.size | default(0)) > 0) }}"
+    wazuh_enroll_ck_uninitialized: >-
+      {{ (not (wazuh_enroll_id_map.client_keys.exists | default(false)))
+         or ((wazuh_enroll_id_map.client_keys.exists | default(false))
+             and (wazuh_enroll_id_map.client_keys.isreg | default(false))
+             and (not (wazuh_enroll_id_map.client_keys.islnk | default(false)))
+             and ((wazuh_enroll_id_map.client_keys.size | default(-1)) == 0)) }}
+    wazuh_enroll_other_three_absent: >-
+      {{ (not (wazuh_enroll_id_map.root_ca.exists | default(false)))
+         and (not (wazuh_enroll_id_map.anchor_committed.exists | default(false)))
+         and (not (wazuh_enroll_id_map.reenroll_secret.exists | default(false))) }}
+    wazuh_enroll_ck_valid: >-
+      {{ (wazuh_enroll_id_map.client_keys.exists | default(false))
+         and (wazuh_enroll_id_map.client_keys.isreg | default(false))
+         and (not (wazuh_enroll_id_map.client_keys.islnk | default(false)))
+         and ((wazuh_enroll_id_map.client_keys.size | default(0)) > 0) }}
     wazuh_enroll_ca_valid: >-
       {{ (wazuh_enroll_id_map.root_ca.exists | default(false))
+         and (wazuh_enroll_id_map.root_ca.isreg | default(false))
+         and (not (wazuh_enroll_id_map.root_ca.islnk | default(false)))
          and ((wazuh_enroll_id_map.root_ca.size | default(0)) > 0)
          and ((wazuh_enroll_root_ca_pem.rc | default(1)) == 0) }}
-    wazuh_enroll_anchor_exists: "{{ wazuh_enroll_id_map.anchor_committed.exists | default(false) }}"
-    wazuh_enroll_reenroll_valid: "{{ (wazuh_enroll_id_map.reenroll_secret.exists | default(false)) and ((wazuh_enroll_id_map.reenroll_secret.size | default(0)) > 0) }}"
-    wazuh_enroll_any_id: >-
-      {{ (wazuh_enroll_id_map.client_keys.exists | default(false))
-         or (wazuh_enroll_id_map.root_ca.exists | default(false))
-         or (wazuh_enroll_id_map.anchor_committed.exists | default(false))
-         or (wazuh_enroll_id_map.reenroll_secret.exists | default(false)) }}
+    wazuh_enroll_anchor_valid: >-
+      {{ (wazuh_enroll_id_map.anchor_committed.exists | default(false))
+         and (wazuh_enroll_id_map.anchor_committed.isreg | default(false))
+         and (not (wazuh_enroll_id_map.anchor_committed.islnk | default(false))) }}
+    wazuh_enroll_reenroll_valid: >-
+      {{ (wazuh_enroll_id_map.reenroll_secret.exists | default(false))
+         and (wazuh_enroll_id_map.reenroll_secret.isreg | default(false))
+         and (not (wazuh_enroll_id_map.reenroll_secret.islnk | default(false)))
+         and ((wazuh_enroll_id_map.reenroll_secret.size | default(0)) > 0) }}
 
 - name: Enroll | Derive deterministic enrollment state
   ansible.builtin.set_fact:
     wazuh_enroll_state: >-
-      {%- if not wazuh_enroll_any_id -%}
+      {%- if wazuh_enroll_ck_uninitialized and wazuh_enroll_other_three_absent -%}
         installed_not_enrolled
       {%- elif wazuh_enroll_ck_valid
                and wazuh_enroll_ca_valid
-               and wazuh_enroll_anchor_exists
+               and wazuh_enroll_anchor_valid
                and wazuh_enroll_reenroll_valid -%}
         enrolled_complete
       {%- else -%}
@@ -94,10 +115,10 @@
     msg: >-
       Partial or inconsistent Wazuh 5.0.0 identity state detected on {{ inventory_hostname }}.
       Refusing automatic re-enrollment; investigate manually.
-      client_keys_valid={{ wazuh_enroll_ck_valid }},
-      root_ca_valid={{ wazuh_enroll_ca_valid }},
-      anchor_committed={{ wazuh_enroll_anchor_exists }},
-      reenroll_secret_valid={{ wazuh_enroll_reenroll_valid }}.
+      client_keys(exists={{ wazuh_enroll_id_map.client_keys.exists | default(false) }}, isreg={{ wazuh_enroll_id_map.client_keys.isreg | default(false) }}, islnk={{ wazuh_enroll_id_map.client_keys.islnk | default(false) }}, size={{ wazuh_enroll_id_map.client_keys.size | default('n/a') }}),
+      root_ca(exists={{ wazuh_enroll_id_map.root_ca.exists | default(false) }}, isreg={{ wazuh_enroll_id_map.root_ca.isreg | default(false) }}, islnk={{ wazuh_enroll_id_map.root_ca.islnk | default(false) }}, valid={{ wazuh_enroll_ca_valid }}),
+      anchor_committed(exists={{ wazuh_enroll_id_map.anchor_committed.exists | default(false) }}, isreg={{ wazuh_enroll_id_map.anchor_committed.isreg | default(false) }}, islnk={{ wazuh_enroll_id_map.anchor_committed.islnk | default(false) }}),
+      reenroll_secret(exists={{ wazuh_enroll_id_map.reenroll_secret.exists | default(false) }}, isreg={{ wazuh_enroll_id_map.reenroll_secret.isreg | default(false) }}, islnk={{ wazuh_enroll_id_map.reenroll_secret.islnk | default(false) }}, size={{ wazuh_enroll_id_map.reenroll_secret.size | default('n/a') }}).
   when:
     - wazuh_enrollment_fail_on_inconsistent_identity | bool
     - wazuh_enroll_state == 'inconsistent_identity'
@@ -305,9 +326,10 @@
           check_mode: false
           when: wazuh_enroll_tmp_dir.path is defined
 
-    - name: Enroll | Verify all 4 Wazuh 5.0.0 identity files were created
+    - name: Enroll | Verify all 4 Wazuh 5.0.0 identity files were created as regular non-symlink files
       ansible.builtin.stat:
         path: "{{ item.value }}"
+        follow: false
       loop: "{{ wazuh_agent_identity_files | dict2items }}"
       loop_control:
         label: "{{ item.key }}"
@@ -315,15 +337,29 @@
       register: wazuh_enroll_post_id_stats
       when: not ansible_check_mode
 
-    - name: Enroll | Assert all 4 Wazuh 5.0.0 identity files exist after enrollment
+    - name: Enroll | Assert all 4 Wazuh 5.0.0 identity files exist and are valid regular files after enrollment
       ansible.builtin.assert:
         that:
           - item.stat.exists
+          - item.stat.isreg | default(false)
+          - not (item.stat.islnk | default(false))
           - (item.item.key == 'anchor_committed') or (item.stat.size > 0)
-        fail_msg: "Post-enrollment identity file missing or empty: {{ item.item.value }}"
+        fail_msg: "Post-enrollment identity file invalid, missing, symlink, or empty: {{ item.item.value }}"
       loop: "{{ wazuh_enroll_post_id_stats.results }}"
       loop_control:
         label: "{{ item.item.key }}"
+      when: not ansible_check_mode
+
+    - name: Enroll | Verify post-enrollment root-ca.pem contains a PEM certificate header
+      ansible.builtin.command:
+        argv:
+          - grep
+          - -q
+          - "BEGIN CERTIFICATE"
+          - "{{ wazuh_agent_identity_files.root_ca }}"
+      become: true
+      changed_when: false
+      no_log: true
       when: not ansible_check_mode
 
 # ------------------------------------------------------------------------------
