@@ -1,0 +1,13 @@
+---
+# Default variables for roles/precheck (overridable via inventory/group_vars/all/defaults.yml)
+
+precheck_supported_os: "{{ soc5_supported_os | default({'Ubuntu': ['24.04', '26.04'], 'Debian': ['13']}) }}"
+precheck_supported_architectures: "{{ soc5_supported_architectures | default(['x86_64', 'aarch64']) }}"
+precheck_min_python_version: "{{ soc5_min_python_version | default('3.9') }}"
+precheck_min_free_mb_var: "{{ soc5_min_free_mb_var | default(512) }}"
+precheck_min_free_mb_tmp: "{{ soc5_min_free_mb_tmp | default(256) }}"
+precheck_required_binaries: "{{ soc5_required_binaries | default(['apt-get', 'apt-cache', 'dpkg-query', 'gpgv', 'systemctl', 'shred']) }}"
+precheck_verify_apt_sources: "{{ soc5_precheck_verify_apt_sources | default(true) }}"
+precheck_verify_manager_tcp: "{{ soc5_precheck_verify_manager_tcp | default(true) }}"
+precheck_manager_tcp_timeout: "{{ soc5_precheck_manager_tcp_timeout | default(5) }}"
+precheck_fail_on_inconsistent_identity: "{{ soc5_precheck_fail_on_inconsistent_identity | default(true) }}"

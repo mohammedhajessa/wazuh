@@ -1,0 +1,257 @@
+---
+# SOC5-ANSIBLE — Read-Only Endpoint Precheck Role
+#
+# Strict guarantees:
+# - 100% read-only: installs nothing, modifies nothing, restarts nothing.
+# - Safe in --check mode (all read-only probes explicitly set check_mode: false).
+# - Inspects OS, architecture, Python runtime, privilege escalation, required tools,
+#   disk space, existing Nexus APT configuration, Wazuh 5.0.0 4-file identity state,
+#   and optional Wazuh Manager 1517/TCP reachability.
+
+- name: Precheck | Verify supported operating system and architecture
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['distribution'] in precheck_supported_os
+      - ansible_facts['distribution_version'] in precheck_supported_os[ansible_facts['distribution']]
+      - ansible_facts['architecture'] in precheck_supported_architectures
+    fail_msg: >-
+      Unsupported platform: {{ ansible_facts['distribution'] }}
+      {{ ansible_facts['distribution_version'] }} ({{ ansible_facts['architecture'] }}).
+      Supported: {{ precheck_supported_os }} / {{ precheck_supported_architectures }}.
+    success_msg: >-
+      Platform supported: {{ ansible_facts['distribution'] }}
+      {{ ansible_facts['distribution_version'] }} ({{ ansible_facts['architecture'] }}).
+
+- name: Precheck | Verify host matches its inventory OS group classification
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['distribution'] == soc5_expected_os_distribution
+      - ansible_facts['distribution_version'] == soc5_expected_os_version
+    fail_msg: >-
+      Inventory OS group mismatch on {{ inventory_hostname }}:
+      expected {{ soc5_expected_os_distribution }} {{ soc5_expected_os_version }},
+      detected {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}.
+    success_msg: >-
+      Inventory OS group matches detected OS ({{ soc5_expected_os_distribution }} {{ soc5_expected_os_version }}).
+  when:
+    - soc5_expected_os_distribution is defined
+    - soc5_expected_os_version is defined
+
+- name: Precheck | Verify Python runtime version meets Ansible and Wazuh verifier minimums
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['python_version'] is version(precheck_min_python_version, '>=')
+    fail_msg: >-
+      Python {{ ansible_facts['python_version'] }} is below minimum {{ precheck_min_python_version }}.
+    success_msg: "Python runtime verified: {{ ansible_facts['python_version'] }}."
+
+- name: Precheck | Verify approved privilege escalation (become root via sudo)
+  ansible.builtin.command:
+    cmd: id -u
+  become: true
+  check_mode: false
+  changed_when: false
+  register: precheck_become_uid
+
+- name: Precheck | Assert root privilege escalation succeeded
+  ansible.builtin.assert:
+    that:
+      - precheck_become_uid.stdout | trim == "0"
+    fail_msg: "Privilege escalation failed: expected uid 0, got '{{ precheck_become_uid.stdout | trim }}'."
+    success_msg: "Privilege escalation verified (effective uid 0)."
+
+- name: Precheck | Verify required endpoint binaries exist
+  ansible.builtin.command:
+    argv:
+      - /bin/sh
+      - -c
+      - 'command -v "$1"'
+      - _
+      - "{{ item }}"
+  loop: "{{ precheck_required_binaries }}"
+  check_mode: false
+  changed_when: false
+  register: precheck_binaries_result
+
+- name: Precheck | Check free disk space on /var and /tmp (read-only)
+  ansible.builtin.shell:
+    cmd: "df -Pm {{ item.path }} | awk 'NR==2 {print $4}'"
+  loop:
+    - { name: "var", path: "/var", min_mb: "{{ precheck_min_free_mb_var }}" }
+    - { name: "tmp", path: "/tmp", min_mb: "{{ precheck_min_free_mb_tmp }}" }
+  check_mode: false
+  changed_when: false
+  register: precheck_disk_raw
+
+- name: Precheck | Assert minimum free disk space on /var and /tmp
+  ansible.builtin.assert:
+    that:
+      - (item.stdout | trim | int) >= (item.item.min_mb | int)
+    fail_msg: >-
+      Insufficient free space on {{ item.item.path }}:
+      {{ item.stdout | trim }} MB free, minimum {{ item.item.min_mb }} MB required.
+    success_msg: >-
+      Disk space OK on {{ item.item.path }}: {{ item.stdout | trim }} MB free.
+  loop: "{{ precheck_disk_raw.results }}"
+  loop_control:
+    label: "{{ item.item.path }}"
+
+- name: Precheck | Inspect existing APT sources without modifying APT or contacting internet
+  ansible.builtin.shell:
+    cmd: >-
+      grep -rhE '^(deb |URIs:)' /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null
+      | grep -vE '^\s*#' || true
+  check_mode: false
+  changed_when: false
+  register: precheck_apt_sources
+  when: precheck_verify_apt_sources | bool
+
+- name: Precheck | Assert at least one APT repository source is configured
+  ansible.builtin.assert:
+    that:
+      - (precheck_apt_sources.stdout_lines | length) > 0
+    fail_msg: "No active APT repository sources found under /etc/apt/sources.list*."
+    success_msg: "Detected {{ precheck_apt_sources.stdout_lines | length }} configured APT source entries."
+  when: precheck_verify_apt_sources | bool
+
+- name: Precheck | Query installed wazuh-agent package state (read-only)
+  ansible.builtin.command:
+    argv:
+      - dpkg-query
+      - -W
+      - "-f=${Status}|${Version}\n"
+      - wazuh-agent
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: precheck_wazuh_pkg
+
+- name: Precheck | Inspect all 4 Wazuh 5.0.0 agent identity files (stat only, never prints secrets)
+  ansible.builtin.stat:
+    path: "{{ item.value }}"
+  loop: "{{ wazuh_agent_identity_files | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  become: true
+  check_mode: false
+  register: precheck_identity_stats
+
+- name: Precheck | Check PEM certificate header in root-ca.pem if present
+  ansible.builtin.command:
+    argv:
+      - grep
+      - -q
+      - "BEGIN CERTIFICATE"
+      - "{{ wazuh_agent_identity_files.root_ca }}"
+  become: true
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  no_log: true
+  register: precheck_root_ca_pem_check
+  when: >-
+    (precheck_identity_stats.results | selectattr('item.key', 'equalto', 'root_ca') | first).stat.exists | default(false)
+
+- name: Precheck | Read wazuh-agentd.state connection status if present
+  ansible.builtin.command:
+    argv:
+      - grep
+      - "^status="
+      - "{{ wazuh_agent_state_file }}"
+  become: true
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: precheck_agent_state_raw
+
+- name: Precheck | Classify existing Wazuh agent and 4-file identity consistency
+  ansible.builtin.set_fact:
+    precheck_wazuh_installed: "{{ precheck_wazuh_pkg.rc == 0 and ('install ok installed' in precheck_wazuh_pkg.stdout) }}"
+    precheck_wazuh_installed_version: >-
+      {{ (precheck_wazuh_pkg.stdout.split('|')[1] | trim)
+         if (precheck_wazuh_pkg.rc == 0 and '|' in precheck_wazuh_pkg.stdout)
+         else 'not_installed' }}
+    precheck_id_map: >-
+      {{ dict(precheck_identity_stats.results | map(attribute='item.key')
+         | zip(precheck_identity_stats.results | map(attribute='stat'))) }}
+
+- name: Precheck | Derive deterministic endpoint lifecycle state
+  ansible.builtin.set_fact:
+    precheck_id_client_keys_valid: "{{ (precheck_id_map.client_keys.exists | default(false)) and ((precheck_id_map.client_keys.size | default(0)) > 0) }}"
+    precheck_id_root_ca_valid: >-
+      {{ (precheck_id_map.root_ca.exists | default(false))
+         and ((precheck_id_map.root_ca.size | default(0)) > 0)
+         and ((precheck_root_ca_pem_check.rc | default(1)) == 0) }}
+    precheck_id_anchor_exists: "{{ precheck_id_map.anchor_committed.exists | default(false) }}"
+    precheck_id_reenroll_valid: "{{ (precheck_id_map.reenroll_secret.exists | default(false)) and ((precheck_id_map.reenroll_secret.size | default(0)) > 0) }}"
+    precheck_id_reenroll_mode: "{{ precheck_id_map.reenroll_secret.mode | default('absent') }}"
+    precheck_id_any_present: >-
+      {{ (precheck_id_map.client_keys.exists | default(false))
+         or (precheck_id_map.root_ca.exists | default(false))
+         or (precheck_id_map.anchor_committed.exists | default(false))
+         or (precheck_id_map.reenroll_secret.exists | default(false)) }}
+
+- name: Precheck | Compute overall agent identity state
+  ansible.builtin.set_fact:
+    precheck_identity_state: >-
+      {%- if not precheck_wazuh_installed and not precheck_id_any_present -%}
+        clean_not_installed
+      {%- elif precheck_wazuh_installed and not precheck_id_any_present -%}
+        installed_not_enrolled
+      {%- elif precheck_wazuh_installed
+               and precheck_id_client_keys_valid
+               and precheck_id_root_ca_valid
+               and precheck_id_anchor_exists
+               and precheck_id_reenroll_valid -%}
+        enrolled_complete
+      {%- else -%}
+        inconsistent_identity
+      {%- endif -%}
+
+- name: Precheck | Fail fast if partial or inconsistent Wazuh identity state is detected
+  ansible.builtin.fail:
+    msg: >-
+      Partial or inconsistent Wazuh 5.0.0 identity state on {{ inventory_hostname }}!
+      Stopping for manual investigation (automatic re-enrollment is prohibited).
+      installed={{ precheck_wazuh_installed }} (version={{ precheck_wazuh_installed_version }}),
+      client_keys_valid={{ precheck_id_client_keys_valid }},
+      root_ca_valid={{ precheck_id_root_ca_valid }},
+      anchor_committed={{ precheck_id_anchor_exists }},
+      reenroll_secret_valid={{ precheck_id_reenroll_valid }} (mode={{ precheck_id_reenroll_mode }}).
+  when:
+    - precheck_fail_on_inconsistent_identity | bool
+    - precheck_identity_state == 'inconsistent_identity'
+
+- name: Precheck | Test TCP reachability to Wazuh Manager (1517/TCP) when configured
+  ansible.builtin.wait_for:
+    host: "{{ wazuh_manager_address }}"
+    port: "{{ wazuh_manager_port }}"
+    state: started
+    timeout: "{{ precheck_manager_tcp_timeout }}"
+  check_mode: false
+  register: precheck_manager_tcp
+  when:
+    - precheck_verify_manager_tcp | bool
+    - (wazuh_manager_address | default('') | length) > 0
+
+- name: Precheck | Assemble structured per-host precheck summary
+  ansible.builtin.set_fact:
+    precheck_summary:
+      host: "{{ inventory_hostname }}"
+      ansible_host: "{{ ansible_host | default(inventory_hostname) }}"
+      os: "{{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}"
+      arch: "{{ ansible_facts['architecture'] }}"
+      python: "{{ ansible_facts['python_version'] }}"
+      device_class: "{{ soc5_device_class | default('unassigned') }}"
+      environment: "{{ soc5_environment | default('unassigned') }}"
+      wazuh_installed: "{{ precheck_wazuh_installed }}"
+      wazuh_version: "{{ precheck_wazuh_installed_version }}"
+      identity_state: "{{ precheck_identity_state }}"
+      reenroll_secret_mode: "{{ precheck_id_reenroll_mode }}"
+      agentd_status: "{{ (precheck_agent_state_raw.stdout | trim) if (precheck_agent_state_raw.rc == 0) else 'unavailable' }}"
+      apt_sources_count: "{{ precheck_apt_sources.stdout_lines | default([]) | length }}"
+      manager_tcp_checked: "{{ (precheck_verify_manager_tcp | bool) and ((wazuh_manager_address | default('') | length) > 0) }}"
+
+- name: Precheck | Display structured per-host summary
+  ansible.builtin.debug:
+    var: precheck_summary

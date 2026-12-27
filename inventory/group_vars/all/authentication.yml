@@ -1,0 +1,45 @@
+---
+# SOC5-ANSIBLE — Isolated SSH Certificate Authentication Configuration
+#
+# Ownership: IAM (enterprise) / Temporary Lab CA (laboratory development).
+# Rules:
+# - NEVER commit private keys, SSH certificates, CA keys, or passwords to Git.
+# - Use existing endpoint accounts (do NOT create new users).
+# - Keep SSH server host-key verification independently enabled (StrictHostKeyChecking=yes).
+# - Replace ONLY these variables (or export SOC5_SSH_* env vars) when migrating
+#   from the temporary laboratory CA to enterprise IAM certificates.
+# - No permanent passwordless sudo is assumed: pass -K (--ask-become-pass)
+#   when prompted by enterprise sudo policy.
+
+# Existing endpoint login account (lab default: "test"; swap to IAM account later)
+soc5_ssh_user: "{{ lookup('env', 'SOC5_SSH_USER') | default('test', true) }}"
+
+# Set to true if enterprise IAM loads short-lived certificates into ssh-agent
+soc5_ssh_use_agent: "{{ (lookup('env', 'SOC5_SSH_USE_AGENT') | default('false', true)) | bool }}"
+
+# External key & certificate paths on the Ansible Controller (strictly outside this repo)
+soc5_ssh_private_key_file: "{{ lookup('env', 'SOC5_SSH_KEY') | default(lookup('env', 'HOME') ~ '/.ssh/soc5_lab_ed25519', true) }}"
+soc5_ssh_certificate_file: "{{ lookup('env', 'SOC5_SSH_CERT') | default(soc5_ssh_private_key_file ~ '-cert.pub', true) }}"
+
+# Independent SSH server host-key verification
+soc5_ssh_strict_host_key_checking: "{{ lookup('env', 'SOC5_SSH_STRICT_HOST_KEY_CHECKING') | default('yes', true) }}"
+soc5_ssh_known_hosts_file: "{{ lookup('env', 'SOC5_SSH_KNOWN_HOSTS') | default(lookup('env', 'HOME') ~ '/.ssh/known_hosts', true) }}"
+
+# Ansible connection bindings (roles and playbooks never hardcode SSH auth)
+ansible_user: "{{ soc5_ssh_user }}"
+ansible_port: 22
+ansible_ssh_private_key_file: "{{ omit if soc5_ssh_use_agent else soc5_ssh_private_key_file }}"
+ansible_ssh_common_args: >-
+  -o PubkeyAuthentication=yes
+  -o PasswordAuthentication=no
+  -o KbdInteractiveAuthentication=no
+  -o StrictHostKeyChecking={{ soc5_ssh_strict_host_key_checking }}
+  -o UserKnownHostsFile={{ soc5_ssh_known_hosts_file }}
+  {% if not soc5_ssh_use_agent -%}
+  -o IdentitiesOnly=yes
+  -o CertificateFile={{ soc5_ssh_certificate_file }}
+  {%- endif %}
+
+# Privilege escalation settings (explicit become: true is set per privileged task)
+ansible_become_method: sudo
+ansible_become_user: root

@@ -1,0 +1,41 @@
+---
+# SOC5-ANSIBLE — Shared Operational Defaults
+#
+# Variable precedence policy:
+# - all/defaults.yml sets safe baseline defaults.
+# - Device class (servers.yml / workstations.yml), OS (ubuntu24/26/debian13.yml),
+#   and environment (staging.yml / production.yml) own strictly disjoint variable
+#   namespaces to prevent accidental group-precedence collisions.
+
+# Supported target platforms for SOC5
+soc5_supported_os:
+  Ubuntu:
+    - "24.04"
+    - "26.04"
+  Debian:
+    - "13"
+
+soc5_supported_architectures:
+  - "x86_64"
+  - "aarch64"
+
+soc5_min_python_version: "3.9"
+
+# Minimum free disk space thresholds (MB) checked read-only during precheck
+soc5_min_free_mb_var: 512
+soc5_min_free_mb_tmp: 256
+
+# Required base binaries on Linux endpoints (standard OS tools; no internet needed)
+soc5_required_binaries:
+  - "apt-get"
+  - "apt-cache"
+  - "dpkg-query"
+  - "gpgv"
+  - "systemctl"
+  - "shred"
+
+# Precheck behavioral controls
+soc5_precheck_verify_apt_sources: true
+soc5_precheck_verify_manager_tcp: true
+soc5_precheck_manager_tcp_timeout: 5
+soc5_precheck_fail_on_inconsistent_identity: true

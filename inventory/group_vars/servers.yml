@@ -1,0 +1,5 @@
+---
+# Disjoint namespace: soc5_device_* (owned ONLY by servers.yml / workstations.yml)
+soc5_device_class: "server"
+wazuh_initial_role_groups:
+  - "servers"

@@ -1,0 +1,9 @@
+---
+# SOC5-ANSIBLE — Pinned Ansible Collection Dependencies
+#
+# The minimal lab starter (precheck role) requires ONLY stock ansible-core (>= 2.16)
+# with zero external collections.
+# Pin any future collections (e.g., community.general for XML management in
+# wazuh_local_config) explicitly by version below before adopting them.
+collections: []
+roles: []

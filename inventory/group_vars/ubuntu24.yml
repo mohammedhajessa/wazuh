@@ -1,0 +1,4 @@
+---
+# Disjoint namespace: soc5_expected_os_* (owned ONLY by ubuntu24/ubuntu26/debian13)
+soc5_expected_os_distribution: "Ubuntu"
+soc5_expected_os_version: "24.04"

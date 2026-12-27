@@ -1,0 +1,38 @@
+---
+# SOC5-ANSIBLE — Wazuh 5.0.0 Target Metadata (Non-Secret)
+#
+# Rules:
+# - NEVER store enrollment tokens, client.keys, or reenroll.secret in this file or in Git.
+# - Official Wazuh Agent DEB packages are transferred from the Controller and kept unmodified.
+# - Native Wazuh agent upgrades remain owned by Wazuh Manager (WPK workflow).
+# - Native centralized policies remain owned by Wazuh Manager (agent.conf).
+
+wazuh_target_version: "5.0.0"
+wazuh_package_revision: "1"
+
+# Controller-side local artifact paths (official unmodified DEB + vendor verification key)
+wazuh_controller_package_root: "{{ playbook_dir }}/../packages/wazuh/{{ wazuh_target_version }}"
+wazuh_gpg_key_controller_path: "{{ wazuh_controller_package_root }}/verification/GPG-KEY-WAZUH"
+
+# Official Wazuh v5.0.0 signing key fingerprint (verified against wazuh/wazuh-ansible@v5.0.0)
+wazuh_gpg_key_fingerprints:
+  - "0DCFCA5547B19D2A6099506096B3EE5F29111145"
+
+# Wazuh Manager endpoint (set to actual Manager IP/FQDN before enrollment/connectivity checks)
+# Leave empty during initial SSH/OS precheck if Manager reachability is not yet in scope.
+wazuh_manager_address: ""
+wazuh_manager_port: 1517
+
+# Verified Wazuh 5.0.0 Linux agent paths (agents remain under /var/ossec/)
+wazuh_agent_base_dir: "/var/ossec"
+wazuh_agent_identity_files:
+  client_keys: "/var/ossec/etc/client.keys"
+  root_ca: "/var/ossec/etc/certs/root-ca.pem"
+  anchor_committed: "/var/ossec/etc/certs/.anchor-committed"
+  reenroll_secret: "/var/ossec/etc/reenroll.secret"
+wazuh_agent_state_file: "/var/ossec/var/run/wazuh-agentd.state"
+
+# Initial Manager group assignment (used ONLY during initial enrollment; Manager owns groups afterward)
+# Override per environment/device class only via explicit non-overlapping variables.
+wazuh_initial_base_groups:
+  - "linux-base"

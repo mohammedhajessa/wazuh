@@ -1,0 +1,17 @@
+---
+# SOC5-ANSIBLE — Read-Only Endpoint Precheck Playbook
+#
+# Usage examples:
+#   ansible-playbook playbooks/precheck.yml --limit lab-ubuntu26-01
+#   ansible-playbook playbooks/precheck.yml --limit lab-ubuntu26-01 -K
+#   ansible-playbook playbooks/precheck.yml --limit staging --check
+#
+# Override Wazuh Manager TCP check inline before updating group_vars/all/wazuh.yml:
+#   ansible-playbook playbooks/precheck.yml --limit lab-ubuntu26-01 -e wazuh_manager_address=192.168.123.10
+
+- name: SOC5 | Endpoint Precheck (Read-Only)
+  hosts: all
+  gather_facts: true
+  become: false
+  roles:
+    - role: precheck

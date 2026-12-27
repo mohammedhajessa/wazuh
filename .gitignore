@@ -1,0 +1,33 @@
+# Secrets, SSH keys, certificates, and Wazuh tokens must NEVER be committed.
+*.key
+*.pem
+*.crt
+*.pub
+*-cert.pub
+*.tok
+*token*
+*secret*
+*vault*
+.vault_pass
+.vault_pass.*
+id_ed25519*
+id_rsa*
+
+# Local operator overrides (keep credentials and lab-local paths outside Git)
+inventory/group_vars/all/authentication.local.yml
+inventory/host_vars/*.local.yml
+.env
+.env.*
+
+# Vendor binaries (downloaded/verified locally on Controller, not stored in Git)
+packages/wazuh/*/*/*.deb
+packages/wazuh/*/*/*.rpm
+packages/wazuh/*/*/*.wpk
+
+# Runtime logs, retries, and caches
+logs/
+*.retry
+__pycache__/
+*.pyc
+.pytest_cache/
+.ansible/

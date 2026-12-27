@@ -1,0 +1,5 @@
+---
+# Disjoint namespace: soc5_environment / wazuh_initial_env_groups (staging vs production)
+soc5_environment: "production"
+wazuh_initial_env_groups:
+  - "production"
