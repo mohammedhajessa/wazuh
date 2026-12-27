@@ -1,0 +1,34 @@
+---
+# Default variables for roles/wazuh_install
+#
+# Strict separation of concerns:
+# - Installs ONLY the unmodified official Wazuh agent DEB transferred from the Controller.
+# - Requires NO Wazuh Manager address and NO enrollment token.
+# - Never upgrades or downgrades an already-installed agent (native Manager WPK owns upgrades).
+
+wazuh_install_version: "{{ wazuh_target_version | default('5.0.0') }}"
+wazuh_install_revision: "{{ wazuh_package_revision | default('1') }}"
+
+# Architecture mapping from Ansible fact to Debian package arch directory & suffix
+wazuh_install_arch_map:
+  x86_64: "amd64"
+  aarch64: "arm64"
+
+# Controller-side source files (override if package filename/path differs)
+wazuh_install_package_root: "{{ wazuh_controller_package_root | default(playbook_dir ~ '/../packages/wazuh/' ~ wazuh_install_version) }}"
+wazuh_install_gpg_key_src: "{{ wazuh_gpg_key_controller_path | default(wazuh_install_package_root ~ '/verification/GPG-KEY-WAZUH') }}"
+wazuh_install_gpg_fingerprints: "{{ wazuh_gpg_key_fingerprints | default(['0DCFCA5547B19D2A6099506096B3EE5F29111145']) }}"
+
+# Fail safely if a different wazuh-agent version is already installed (never silently upgrade/downgrade)
+wazuh_install_fail_on_version_mismatch: true
+
+# Optional non-secret initial agent name & groups applied by official DEB into <enrollment> on fresh install.
+# Leave wazuh_install_agent_name empty to use the endpoint's OS hostname.
+wazuh_install_agent_name: ""
+wazuh_install_initial_groups: >-
+  {{ ((wazuh_initial_base_groups | default([]))
+      + (wazuh_initial_role_groups | default([]))
+      + (wazuh_initial_env_groups | default([]))) | unique }}
+
+# Never disable signature verification in staging or production
+wazuh_install_verify_signature: true

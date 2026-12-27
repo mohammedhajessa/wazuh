@@ -3,6 +3,11 @@
 #
 # Rules:
 # - NEVER store enrollment tokens, client.keys, or reenroll.secret in this file or in Git.
+# - The Wazuh 5.0.0 enrollment token is the single source of truth for enrollment
+#   connection parameters (Manager address, optional port/prefix, CA trust, credential).
+# - Separate Manager address/port/prefix variables below are OPTIONAL (for independent
+#   monitoring or standalone precheck). If set alongside an enrollment token, conflicting
+#   values fail safely during enrollment.
 # - Official Wazuh Agent DEB packages are transferred from the Controller and kept unmodified.
 # - Native Wazuh agent upgrades remain owned by Wazuh Manager (WPK workflow).
 # - Native centralized policies remain owned by Wazuh Manager (agent.conf).
@@ -18,10 +23,15 @@ wazuh_gpg_key_controller_path: "{{ wazuh_controller_package_root }}/verification
 wazuh_gpg_key_fingerprints:
   - "0DCFCA5547B19D2A6099506096B3EE5F29111145"
 
-# Wazuh Manager endpoint (set to actual Manager IP/FQDN before enrollment/connectivity checks)
-# Leave empty during initial SSH/OS precheck if Manager reachability is not yet in scope.
+# Wazuh 5.0.0 connection defaults (used when optional fields are omitted from the enrollment token)
+wazuh_default_manager_port: 1517
+wazuh_default_manager_prefix: "wazuh-manager"
+
+# OPTIONAL independent Manager coordinates (leave empty for token-driven enrollment and install-only runs).
+# If explicitly set when enrolling with a token, roles/wazuh_enrollment checks for conflicts and fails safely.
 wazuh_manager_address: ""
-wazuh_manager_port: 1517
+wazuh_manager_port: ""
+wazuh_manager_prefix: ""
 
 # Verified Wazuh 5.0.0 Linux agent paths (agents remain under /var/ossec/)
 wazuh_agent_base_dir: "/var/ossec"
@@ -32,7 +42,6 @@ wazuh_agent_identity_files:
   reenroll_secret: "/var/ossec/etc/reenroll.secret"
 wazuh_agent_state_file: "/var/ossec/var/run/wazuh-agentd.state"
 
-# Initial Manager group assignment (used ONLY during initial enrollment; Manager owns groups afterward)
-# Override per environment/device class only via explicit non-overlapping variables.
+# Initial Manager group assignment (applied ONLY during fresh install/enrollment; Manager owns groups afterward)
 wazuh_initial_base_groups:
   - "linux-base"

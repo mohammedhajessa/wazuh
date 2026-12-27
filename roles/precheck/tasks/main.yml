@@ -222,10 +222,10 @@
     - precheck_fail_on_inconsistent_identity | bool
     - precheck_identity_state == 'inconsistent_identity'
 
-- name: Precheck | Test TCP reachability to Wazuh Manager (1517/TCP) when configured
+- name: Precheck | Test TCP reachability to optional Wazuh Manager address when configured
   ansible.builtin.wait_for:
     host: "{{ wazuh_manager_address }}"
-    port: "{{ wazuh_manager_port }}"
+    port: "{{ (wazuh_manager_port | string | length > 0) | ternary(wazuh_manager_port | int, wazuh_default_manager_port | int) }}"
     state: started
     timeout: "{{ precheck_manager_tcp_timeout }}"
   check_mode: false

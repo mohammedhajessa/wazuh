@@ -1,0 +1,33 @@
+---
+# Default variables for roles/wazuh_enrollment
+#
+# Rules:
+# - The Wazuh 5.0.0 enrollment token is the single source of truth for Manager
+#   address, optional port/prefix, CA trust anchor, and enrollment credential.
+# - Provide the token ONLY at runtime (out-of-band Controller file or Ansible Vault / -e).
+#   NEVER commit enrollment tokens to Git or inventory files.
+# - Do NOT require wazuh_manager_address. If optional wazuh_manager_address / port / prefix
+#   are also set, conflicting values fail safely before enrolling.
+
+# Runtime enrollment token sources (choose ONE; leave both empty on already-enrolled re-runs)
+wazuh_enrollment_token_file: "{{ lookup('env', 'WAZUH_ENROLLMENT_TOKEN_FILE') | default('', true) }}"
+wazuh_enrollment_token: "{{ lookup('env', 'WAZUH_ENROLLMENT_TOKEN') | default('', true) }}"
+
+# Wazuh 5.0.0 connection defaults when omitted from the token's adr field
+wazuh_enrollment_default_port: "{{ wazuh_default_manager_port | default(1517) }}"
+wazuh_enrollment_default_prefix: "{{ wazuh_default_manager_prefix | default('wazuh-manager') }}"
+
+# Require credential: present in token (fail on --no-credential tokens unless explicitly opted in)
+wazuh_enrollment_allow_no_credential: false
+
+# Reachability check against the token's extracted Manager host:port before enrolling
+wazuh_enrollment_check_reachability: true
+wazuh_enrollment_tcp_timeout: 10
+
+# Start/enable wazuh-agent after enrollment and poll wazuh-agentd.state with bounded retries
+wazuh_enrollment_start_service: true
+wazuh_enrollment_connect_retries: 12
+wazuh_enrollment_connect_delay: 5
+
+# Stop for investigation if partial/inconsistent 4-file identity state is detected
+wazuh_enrollment_fail_on_inconsistent_identity: true

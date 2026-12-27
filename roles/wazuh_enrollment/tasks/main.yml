@@ -1,0 +1,370 @@
+---
+# SOC5-ANSIBLE — Independent Wazuh 5.0.0 Token-Driven Agent Enrollment Role
+#
+# Strict guarantees:
+# - Enrollment token is the SINGLE source of truth for Manager address, optional port/prefix,
+#   CA trust anchor, and enrollment credential. Separate Manager address is NOT required.
+# - Uses Wazuh 5.0.0's official `/var/ossec/bin/wazuh-agent-auth --show-token` to validate the
+#   token and extract non-secret metadata without ever logging the decoded credential.
+# - Detects conflicts safely if optional wazuh_manager_address / port / prefix are also set.
+# - Preserves all 4 Wazuh 5.0.0 identity files on already-enrolled hosts; fails fast on
+#   partial/inconsistent identity state (never auto-re-enrolls).
+# - Stages token strictly at mode 0600 (no_log: true) and destroys it with `shred -u` in always:.
+# - Verifies post-enrollment Manager connectivity via bounded retry polling (never fixed sleep).
+
+- name: Enroll | Verify wazuh-agent-auth binary is installed
+  ansible.builtin.stat:
+    path: "{{ wazuh_agent_base_dir }}/bin/wazuh-agent-auth"
+  become: true
+  check_mode: false
+  register: wazuh_enroll_auth_bin
+
+- name: Enroll | Assert wazuh-agent is installed before enrollment
+  ansible.builtin.assert:
+    that:
+      - wazuh_enroll_auth_bin.stat.exists
+      - wazuh_enroll_auth_bin.stat.executable
+    fail_msg: >-
+      {{ wazuh_agent_base_dir }}/bin/wazuh-agent-auth was not found on {{ inventory_hostname }}.
+      Run roles/wazuh_install before roles/wazuh_enrollment.
+
+- name: Enroll | Inspect all 4 Wazuh 5.0.0 identity files (stat only, never prints secrets)
+  ansible.builtin.stat:
+    path: "{{ item.value }}"
+  loop: "{{ wazuh_agent_identity_files | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  become: true
+  check_mode: false
+  register: wazuh_enroll_identity_stats
+
+- name: Enroll | Check PEM certificate header in root-ca.pem if present
+  ansible.builtin.command:
+    argv:
+      - grep
+      - -q
+      - "BEGIN CERTIFICATE"
+      - "{{ wazuh_agent_identity_files.root_ca }}"
+  become: true
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  no_log: true
+  register: wazuh_enroll_root_ca_pem
+  when: >-
+    (wazuh_enroll_identity_stats.results | selectattr('item.key', 'equalto', 'root_ca') | first).stat.exists | default(false)
+
+- name: Enroll | Classify current 4-file Wazuh 5.0.0 identity state
+  ansible.builtin.set_fact:
+    wazuh_enroll_id_map: >-
+      {{ dict(wazuh_enroll_identity_stats.results | map(attribute='item.key')
+         | zip(wazuh_enroll_identity_stats.results | map(attribute='stat'))) }}
+
+- name: Enroll | Evaluate individual identity file validity
+  ansible.builtin.set_fact:
+    wazuh_enroll_ck_valid: "{{ (wazuh_enroll_id_map.client_keys.exists | default(false)) and ((wazuh_enroll_id_map.client_keys.size | default(0)) > 0) }}"
+    wazuh_enroll_ca_valid: >-
+      {{ (wazuh_enroll_id_map.root_ca.exists | default(false))
+         and ((wazuh_enroll_id_map.root_ca.size | default(0)) > 0)
+         and ((wazuh_enroll_root_ca_pem.rc | default(1)) == 0) }}
+    wazuh_enroll_anchor_exists: "{{ wazuh_enroll_id_map.anchor_committed.exists | default(false) }}"
+    wazuh_enroll_reenroll_valid: "{{ (wazuh_enroll_id_map.reenroll_secret.exists | default(false)) and ((wazuh_enroll_id_map.reenroll_secret.size | default(0)) > 0) }}"
+    wazuh_enroll_any_id: >-
+      {{ (wazuh_enroll_id_map.client_keys.exists | default(false))
+         or (wazuh_enroll_id_map.root_ca.exists | default(false))
+         or (wazuh_enroll_id_map.anchor_committed.exists | default(false))
+         or (wazuh_enroll_id_map.reenroll_secret.exists | default(false)) }}
+
+- name: Enroll | Derive deterministic enrollment state
+  ansible.builtin.set_fact:
+    wazuh_enroll_state: >-
+      {%- if not wazuh_enroll_any_id -%}
+        installed_not_enrolled
+      {%- elif wazuh_enroll_ck_valid
+               and wazuh_enroll_ca_valid
+               and wazuh_enroll_anchor_exists
+               and wazuh_enroll_reenroll_valid -%}
+        enrolled_complete
+      {%- else -%}
+        inconsistent_identity
+      {%- endif -%}
+
+- name: Enroll | Fail fast on partial or inconsistent Wazuh 5.0.0 identity state
+  ansible.builtin.fail:
+    msg: >-
+      Partial or inconsistent Wazuh 5.0.0 identity state detected on {{ inventory_hostname }}.
+      Refusing automatic re-enrollment; investigate manually.
+      client_keys_valid={{ wazuh_enroll_ck_valid }},
+      root_ca_valid={{ wazuh_enroll_ca_valid }},
+      anchor_committed={{ wazuh_enroll_anchor_exists }},
+      reenroll_secret_valid={{ wazuh_enroll_reenroll_valid }}.
+  when:
+    - wazuh_enrollment_fail_on_inconsistent_identity | bool
+    - wazuh_enroll_state == 'inconsistent_identity'
+
+- name: Enroll | Report already-enrolled agent (preserving existing identity and Manager groups)
+  ansible.builtin.debug:
+    msg: >-
+      Wazuh agent on {{ inventory_hostname }} already has a complete 4-file Wazuh 5.0.0 identity;
+      preserving existing registration and skipping enrollment.
+  when: wazuh_enroll_state == 'enrolled_complete'
+
+# ------------------------------------------------------------------------------
+# Perform token-driven enrollment ONLY when installed_not_enrolled
+# ------------------------------------------------------------------------------
+- name: Enroll | Perform secure token-driven enrollment
+  when: wazuh_enroll_state == 'installed_not_enrolled'
+  block:
+    - name: Enroll | Check which runtime token source was provided (no_log)
+      ansible.builtin.set_fact:
+        wazuh_enroll_has_token_file: "{{ (wazuh_enrollment_token_file | default('') | length) > 0 }}"
+        wazuh_enroll_has_token_var: "{{ (wazuh_enrollment_token | default('') | length) > 0 }}"
+      no_log: true
+
+    - name: Enroll | Ensure mutually exclusive enrollment token source is provided
+      ansible.builtin.assert:
+        that:
+          - not (wazuh_enroll_has_token_file and wazuh_enroll_has_token_var)
+          - wazuh_enroll_has_token_file or wazuh_enroll_has_token_var
+        fail_msg: >-
+          Provide exactly ONE runtime enrollment token source:
+          either wazuh_enrollment_token_file (Controller file path, e.g., -e wazuh_enrollment_token_file=/root/enroll.tok)
+          OR wazuh_enrollment_token (Vault/runtime string). Never commit tokens to Git.
+
+    - name: Enroll | Verify Controller token file exists when wazuh_enrollment_token_file is used
+      ansible.builtin.stat:
+        path: "{{ wazuh_enrollment_token_file }}"
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      register: wazuh_enroll_ctrl_token_stat
+      when: wazuh_enroll_has_token_file | bool
+
+    - name: Enroll | Assert Controller token file is readable
+      ansible.builtin.assert:
+        that:
+          - wazuh_enroll_ctrl_token_stat.stat.exists
+          - wazuh_enroll_ctrl_token_stat.stat.isreg
+          - wazuh_enroll_ctrl_token_stat.stat.size > 0
+        fail_msg: "Enrollment token file not found or empty on Controller: {{ wazuh_enrollment_token_file }}."
+      when: wazuh_enroll_has_token_file | bool
+
+    - name: Enroll | Stage token securely, validate metadata, check reachability, and enroll
+      become: true
+      block:
+        - name: Enroll | Create restricted temporary directory for enrollment token
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: soc5-wazuh-enroll-
+          check_mode: false
+          register: wazuh_enroll_tmp_dir
+
+        - name: Enroll | Enforce 0700 permissions on temporary enrollment directory
+          ansible.builtin.file:
+            path: "{{ wazuh_enroll_tmp_dir.path }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0700"
+          check_mode: false
+
+        - name: Enroll | Stage enrollment token from Controller file (mode 0600, no_log)
+          ansible.builtin.copy:
+            src: "{{ wazuh_enrollment_token_file }}"
+            dest: "{{ wazuh_enroll_tmp_dir.path }}/enroll.tok"
+            owner: root
+            group: root
+            mode: "0600"
+          check_mode: false
+          no_log: true
+          when: wazuh_enroll_has_token_file | bool
+
+        - name: Enroll | Stage enrollment token from runtime variable (mode 0600, no_log)
+          ansible.builtin.copy:
+            content: "{{ wazuh_enrollment_token | trim }}\n"
+            dest: "{{ wazuh_enroll_tmp_dir.path }}/enroll.tok"
+            owner: root
+            group: root
+            mode: "0600"
+          check_mode: false
+          no_log: true
+          when: wazuh_enroll_has_token_var | bool
+
+        - name: Enroll | Decode non-secret token metadata with official wazuh-agent-auth --show-token
+          ansible.builtin.command:
+            argv:
+              - "{{ wazuh_agent_base_dir }}/bin/wazuh-agent-auth"
+              - --show-token
+              - --token-file
+              - "{{ wazuh_enroll_tmp_dir.path }}/enroll.tok"
+          check_mode: false
+          changed_when: false
+          register: wazuh_enroll_show_token
+
+        - name: Enroll | Write redacted --show-token description to temp file for parsing
+          ansible.builtin.copy:
+            content: "{{ wazuh_enroll_show_token.stdout }}\n"
+            dest: "{{ wazuh_enroll_tmp_dir.path }}/token_desc.txt"
+            owner: root
+            group: root
+            mode: "0600"
+          check_mode: false
+          changed_when: false
+
+        - name: Enroll | Parse token connection parameters and check for conflicts with optional Manager vars
+          ansible.builtin.script:
+            cmd: >-
+              parse_token_description.py
+              --input-file "{{ wazuh_enroll_tmp_dir.path }}/token_desc.txt"
+              --default-port "{{ wazuh_enrollment_default_port }}"
+              --default-prefix "{{ wazuh_enrollment_default_prefix }}"
+              --expected-address "{{ wazuh_manager_address | default('') }}"
+              --expected-port "{{ wazuh_manager_port | default('') }}"
+              --expected-prefix "{{ wazuh_manager_prefix | default('') }}"
+            executable: "{{ ansible_facts['python']['executable'] }}"
+          check_mode: false
+          changed_when: false
+          register: wazuh_enroll_token_parse
+
+        - name: Enroll | Store non-secret parsed token connection metadata
+          ansible.builtin.set_fact:
+            wazuh_enroll_token_meta: "{{ wazuh_enroll_token_parse.stdout | from_json }}"
+
+        - name: Enroll | Assert token carries a CA trust anchor and required enrollment credential
+          ansible.builtin.assert:
+            that:
+              - wazuh_enroll_token_meta.has_trust_anchor | bool
+              - (wazuh_enroll_token_meta.credential_present | bool) or (wazuh_enrollment_allow_no_credential | bool)
+            fail_msg: >-
+              Enrollment token validation failed:
+              has_trust_anchor={{ wazuh_enroll_token_meta.has_trust_anchor }},
+              credential_present={{ wazuh_enroll_token_meta.credential_present }}.
+            success_msg: >-
+              Token validated (single source of truth): manager={{ wazuh_enroll_token_meta.host }}:{{ wazuh_enroll_token_meta.port }}/{{ wazuh_enroll_token_meta.prefix }},
+              token_id={{ wazuh_enroll_token_meta.token_id | default('none') }},
+              trust_anchor={{ 'pin' if wazuh_enroll_token_meta.has_pin else 'embedded_ca' }}.
+
+        - name: Enroll | Check TCP reachability to Manager host:port extracted from enrollment token
+          ansible.builtin.wait_for:
+            host: "{{ wazuh_enroll_token_meta.host }}"
+            port: "{{ wazuh_enroll_token_meta.port }}"
+            state: started
+            timeout: "{{ wazuh_enrollment_tcp_timeout }}"
+          check_mode: false
+          when: wazuh_enrollment_check_reachability | bool
+
+        - name: Enroll | Preview enrollment in check mode using official --dry-run
+          ansible.builtin.command:
+            argv:
+              - "{{ wazuh_agent_base_dir }}/bin/wazuh-agent-auth"
+              - --token-file
+              - "{{ wazuh_enroll_tmp_dir.path }}/enroll.tok"
+              - --dry-run
+          check_mode: false
+          changed_when: false
+          register: wazuh_enroll_dry_run
+          when: ansible_check_mode
+
+        - name: Enroll | Display --dry-run result in check mode
+          ansible.builtin.debug:
+            var: wazuh_enroll_dry_run.stdout_lines
+          when: ansible_check_mode
+
+        - name: Enroll | Ensure wazuh-agent is stopped prior to running wazuh-agent-auth
+          ansible.builtin.systemd_service:
+            name: wazuh-agent
+            state: stopped
+          when: not ansible_check_mode
+
+        - name: Enroll | Enroll agent using official wazuh-agent-auth --token-file
+          ansible.builtin.command:
+            argv:
+              - "{{ wazuh_agent_base_dir }}/bin/wazuh-agent-auth"
+              - --token-file
+              - "{{ wazuh_enroll_tmp_dir.path }}/enroll.tok"
+          changed_when: true
+          register: wazuh_enroll_exec
+          when: not ansible_check_mode
+
+      always:
+        - name: Enroll | Shred temporary enrollment token file on endpoint
+          ansible.builtin.command:
+            argv:
+              - shred
+              - -u
+              - "{{ wazuh_enroll_tmp_dir.path }}/enroll.tok"
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          when: wazuh_enroll_tmp_dir.path is defined
+
+        - name: Enroll | Remove temporary enrollment directory
+          ansible.builtin.file:
+            path: "{{ wazuh_enroll_tmp_dir.path }}"
+            state: absent
+          check_mode: false
+          when: wazuh_enroll_tmp_dir.path is defined
+
+    - name: Enroll | Verify all 4 Wazuh 5.0.0 identity files were created
+      ansible.builtin.stat:
+        path: "{{ item.value }}"
+      loop: "{{ wazuh_agent_identity_files | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+      become: true
+      register: wazuh_enroll_post_id_stats
+      when: not ansible_check_mode
+
+    - name: Enroll | Assert all 4 Wazuh 5.0.0 identity files exist after enrollment
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+          - (item.item.key == 'anchor_committed') or (item.stat.size > 0)
+        fail_msg: "Post-enrollment identity file missing or empty: {{ item.item.value }}"
+      loop: "{{ wazuh_enroll_post_id_stats.results }}"
+      loop_control:
+        label: "{{ item.item.key }}"
+      when: not ansible_check_mode
+
+# ------------------------------------------------------------------------------
+# Service activation and bounded-retry connection verification
+# ------------------------------------------------------------------------------
+- name: Enroll | Enable and start wazuh-agent service
+  ansible.builtin.systemd_service:
+    name: wazuh-agent
+    daemon_reload: true
+    enabled: true
+    state: started
+  become: true
+  when:
+    - wazuh_enrollment_start_service | bool
+    - not ansible_check_mode
+
+- name: Enroll | Poll wazuh-agentd.state with bounded retries until status='connected'
+  ansible.builtin.command:
+    argv:
+      - grep
+      - "^status='connected'$"
+      - "{{ wazuh_agent_state_file }}"
+  become: true
+  changed_when: false
+  register: wazuh_enroll_conn_poll
+  until: wazuh_enroll_conn_poll.rc == 0
+  retries: "{{ wazuh_enrollment_connect_retries }}"
+  delay: "{{ wazuh_enrollment_connect_delay }}"
+  when:
+    - wazuh_enrollment_start_service | bool
+    - not ansible_check_mode
+
+- name: Enroll | Display safe non-secret enrollment summary
+  ansible.builtin.debug:
+    msg:
+      host: "{{ inventory_hostname }}"
+      prior_state: "{{ wazuh_enroll_state }}"
+      enrolled_now: "{{ (wazuh_enroll_state == 'installed_not_enrolled') and (not ansible_check_mode) }}"
+      manager_endpoint: >-
+        {{ (wazuh_enroll_token_meta.host ~ ':' ~ wazuh_enroll_token_meta.port ~ '/' ~ wazuh_enroll_token_meta.prefix)
+           if (wazuh_enroll_token_meta is defined)
+           else 'existing_enrollment_preserved' }}
+      token_id: "{{ wazuh_enroll_token_meta.token_id | default('n/a') }}"
+      agentd_status: "{{ (wazuh_enroll_conn_poll.stdout | trim) if (wazuh_enroll_conn_poll is defined and wazuh_enroll_conn_poll.rc | default(1) == 0) else 'not_polled' }}"

@@ -1,0 +1,225 @@
+---
+# SOC5-ANSIBLE — Independent Official Wazuh 5.0.0 Agent Installation Role
+#
+# Strict guarantees:
+# - Installs ONLY the unmodified official Wazuh agent DEB transferred from the Controller.
+# - Verifies package integrity (SHA-256) and vendor _gpgbuilder signature via official
+#   wazuh/wazuh-ansible@v5.0.0 verify_package_signature.py before invoking APT.
+# - Requires NO Wazuh Manager address and NO enrollment token (strictly separated from enrollment).
+# - Never upgrades or downgrades an already-installed agent (Wazuh Manager WPK owns upgrades).
+
+- name: Install | Query current wazuh-agent package state
+  ansible.builtin.command:
+    argv:
+      - dpkg-query
+      - -W
+      - "-f=${Status}|${Version}\n"
+      - wazuh-agent
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: wazuh_install_dpkg_query
+
+- name: Install | Evaluate existing wazuh-agent installation state
+  ansible.builtin.set_fact:
+    wazuh_install_already_installed: >-
+      {{ wazuh_install_dpkg_query.rc == 0 and ('install ok installed' in wazuh_install_dpkg_query.stdout) }}
+    wazuh_install_current_version: >-
+      {{ (wazuh_install_dpkg_query.stdout.split('|')[1] | trim)
+         if (wazuh_install_dpkg_query.rc == 0 and '|' in wazuh_install_dpkg_query.stdout)
+         else 'not_installed' }}
+    wazuh_install_expected_version: "{{ wazuh_install_version }}-{{ wazuh_install_revision }}"
+
+- name: Install | Fail safely if a different wazuh-agent version is already installed
+  ansible.builtin.fail:
+    msg: >-
+      wazuh-agent {{ wazuh_install_current_version }} is already installed on {{ inventory_hostname }},
+      which differs from target {{ wazuh_install_expected_version }}.
+      SOC5 never silently upgrades or downgrades an existing Wazuh agent (native Wazuh Manager WPK owns upgrades).
+  when:
+    - wazuh_install_already_installed | bool
+    - wazuh_install_fail_on_version_mismatch | bool
+    - not (wazuh_install_current_version is match('^' ~ (wazuh_install_version | regex_escape) ~ '(-|$)'))
+
+- name: Install | Report already-installed matching wazuh-agent (no action needed)
+  ansible.builtin.debug:
+    msg: >-
+      wazuh-agent {{ wazuh_install_current_version }} is already installed on {{ inventory_hostname }};
+      skipping package transfer and installation.
+  when: wazuh_install_already_installed | bool
+
+- name: Install | Transfer, verify, and install official unmodified wazuh-agent DEB
+  when: not (wazuh_install_already_installed | bool)
+  block:
+    - name: Install | Resolve Debian architecture for target endpoint
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['architecture'] in wazuh_install_arch_map
+        fail_msg: >-
+          Unsupported architecture '{{ ansible_facts['architecture'] }}' for DEB selection.
+          Supported: {{ wazuh_install_arch_map.keys() | list }}.
+
+    - name: Install | Compute Controller artifact paths
+      ansible.builtin.set_fact:
+        wazuh_install_deb_arch: "{{ wazuh_install_arch_map[ansible_facts['architecture']] }}"
+        wazuh_install_deb_filename: >-
+          wazuh-agent_{{ wazuh_install_version }}-{{ wazuh_install_revision }}_{{ wazuh_install_arch_map[ansible_facts['architecture']] }}.deb
+
+    - name: Install | Resolve Controller DEB path
+      ansible.builtin.set_fact:
+        wazuh_install_deb_controller_path: >-
+          {{ wazuh_install_deb_src | default(wazuh_install_package_root ~ '/' ~ wazuh_install_deb_arch ~ '/' ~ wazuh_install_deb_filename) }}
+
+    - name: Install | Check official DEB exists on Ansible Controller
+      ansible.builtin.stat:
+        path: "{{ wazuh_install_deb_controller_path }}"
+        get_checksum: true
+        checksum_algorithm: sha256
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      register: wazuh_install_controller_deb_stat
+
+    - name: Install | Assert official DEB is staged on Controller
+      ansible.builtin.assert:
+        that:
+          - wazuh_install_controller_deb_stat.stat.exists
+          - wazuh_install_controller_deb_stat.stat.isreg
+        fail_msg: >-
+          Official Wazuh agent DEB not found on Controller at {{ wazuh_install_deb_controller_path }}.
+          Place the unmodified vendor DEB there before running installation.
+
+    - name: Install | Check official GPG-KEY-WAZUH exists on Ansible Controller
+      ansible.builtin.stat:
+        path: "{{ wazuh_install_gpg_key_src }}"
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      register: wazuh_install_controller_gpg_stat
+      when: wazuh_install_verify_signature | bool
+
+    - name: Install | Assert official GPG-KEY-WAZUH is staged on Controller
+      ansible.builtin.assert:
+        that:
+          - wazuh_install_controller_gpg_stat.stat.exists
+          - wazuh_install_controller_gpg_stat.stat.isreg
+        fail_msg: >-
+          Official Wazuh GPG key not found on Controller at {{ wazuh_install_gpg_key_src }}.
+          Signature verification cannot be bypassed.
+      when: wazuh_install_verify_signature | bool
+
+    - name: Install | Stage, cryptographically verify, and install official DEB on endpoint
+      become: true
+      block:
+        - name: Install | Create temporary staging directory on endpoint
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: soc5-wazuh-install-
+          check_mode: false
+          register: wazuh_install_stage_dir
+
+        - name: Install | Set strict permissions on staging directory
+          ansible.builtin.file:
+            path: "{{ wazuh_install_stage_dir.path }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0700"
+          check_mode: false
+
+        - name: Install | Transfer official unmodified DEB from Controller to endpoint
+          ansible.builtin.copy:
+            src: "{{ wazuh_install_deb_controller_path }}"
+            dest: "{{ wazuh_install_stage_dir.path }}/{{ wazuh_install_deb_filename }}"
+            owner: root
+            group: root
+            mode: "0644"
+          check_mode: false
+          register: wazuh_install_copied_deb
+
+        - name: Install | Verify transferred DEB SHA-256 matches Controller artifact
+          ansible.builtin.stat:
+            path: "{{ wazuh_install_stage_dir.path }}/{{ wazuh_install_deb_filename }}"
+            get_checksum: true
+            checksum_algorithm: sha256
+          check_mode: false
+          register: wazuh_install_target_deb_stat
+
+        - name: Install | Assert transferred DEB digest matches Controller artifact
+          ansible.builtin.assert:
+            that:
+              - wazuh_install_target_deb_stat.stat.checksum == wazuh_install_controller_deb_stat.stat.checksum
+            fail_msg: >-
+              SHA-256 mismatch after transferring {{ wazuh_install_deb_filename }} to {{ inventory_hostname }}.
+            success_msg: "Transferred DEB SHA-256 verified ({{ wazuh_install_target_deb_stat.stat.checksum }})."
+
+        - name: Install | Transfer official GPG-KEY-WAZUH to staging directory
+          ansible.builtin.copy:
+            src: "{{ wazuh_install_gpg_key_src }}"
+            dest: "{{ wazuh_install_stage_dir.path }}/GPG-KEY-WAZUH"
+            owner: root
+            group: root
+            mode: "0644"
+          check_mode: false
+          when: wazuh_install_verify_signature | bool
+
+        - name: Install | Verify official Wazuh _gpgbuilder DEB signature against pinned fingerprint
+          ansible.builtin.script:
+            cmd: >-
+              verify_package_signature.py
+              "{{ wazuh_install_stage_dir.path }}/GPG-KEY-WAZUH"
+              "{{ wazuh_install_gpg_fingerprints | join(',') }}"
+              "{{ wazuh_install_stage_dir.path }}/{{ wazuh_install_deb_filename }}"
+            executable: "{{ ansible_facts['python']['executable'] }}"
+          check_mode: false
+          changed_when: false
+          register: wazuh_install_sig_check
+          when: wazuh_install_verify_signature | bool
+
+        - name: Install | Build non-secret installation environment (no token, no Manager address)
+          ansible.builtin.set_fact:
+            wazuh_install_env: >-
+              {{ ({}
+                  | combine({'WAZUH_AGENT_NAME': wazuh_install_agent_name} if (wazuh_install_agent_name | length > 0) else {})
+                  | combine({'WAZUH_AGENT_GROUP': (wazuh_install_initial_groups | join(','))} if (wazuh_install_initial_groups | length > 0) else {})) }}
+
+        - name: Install | Install verified official wazuh-agent DEB using local APT dependencies
+          ansible.builtin.apt:
+            deb: "{{ wazuh_install_stage_dir.path }}/{{ wazuh_install_deb_filename }}"
+            state: present
+            update_cache: false
+          environment: "{{ wazuh_install_env }}"
+          register: wazuh_install_apt_result
+
+        - name: Install | Reload systemd units after fresh installation (does not start agent before enrollment)
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+          when: not ansible_check_mode
+
+      always:
+        - name: Install | Clean up temporary staging directory
+          ansible.builtin.file:
+            path: "{{ wazuh_install_stage_dir.path }}"
+            state: absent
+          check_mode: false
+          when: wazuh_install_stage_dir.path is defined
+
+    - name: Install | Verify installed wazuh-agent package and wazuh-agent-auth binary
+      ansible.builtin.command:
+        argv:
+          - dpkg-query
+          - -W
+          - "-f=${Status}|${Version}\n"
+          - wazuh-agent
+      changed_when: false
+      register: wazuh_install_post_dpkg
+      when: not ansible_check_mode
+
+    - name: Install | Assert wazuh-agent package is installed cleanly
+      ansible.builtin.assert:
+        that:
+          - wazuh_install_post_dpkg.rc == 0
+          - "'install ok installed' in wazuh_install_post_dpkg.stdout"
+        fail_msg: "wazuh-agent installation verification failed: {{ wazuh_install_post_dpkg.stdout | default('') }}"
+        success_msg: "Verified wazuh-agent installed: {{ wazuh_install_post_dpkg.stdout | trim }}."
+      when: not ansible_check_mode

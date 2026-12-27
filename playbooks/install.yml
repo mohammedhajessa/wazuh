@@ -1,0 +1,39 @@
+---
+# SOC5-ANSIBLE — Official Wazuh 5.0.0 Agent Installation & Token-Driven Enrollment Playbook
+#
+# Preserves strict separation between independent roles:
+#   1. precheck          (--tags precheck)  Read-only platform, APT & identity check
+#   2. wazuh_install     (--tags install)   Controller DEB transfer + signature verify + install (NO token/Manager needed)
+#   3. wazuh_enrollment  (--tags enroll)    Token-driven enrollment (token is single source of truth; NO Manager addr needed)
+#
+# Usage examples:
+#   # Installation ONLY (no Manager address and no enrollment token required):
+#   ansible-playbook playbooks/install.yml --limit lab-ubuntu26-01 --tags precheck,install
+#   # or:
+#   ansible-playbook playbooks/install.yml --limit lab-ubuntu26-01 -e soc5_install_only=true
+#
+#   # Enrollment ONLY on an already-installed host (Manager address extracted from token):
+#   ansible-playbook playbooks/install.yml --limit lab-ubuntu26-01 --tags precheck,enroll \
+#     -e wazuh_enrollment_token_file=/root/enroll.tok
+#
+#   # Full install + enrollment in one run (Manager address extracted from token):
+#   ansible-playbook playbooks/install.yml --limit lab-ubuntu26-01 \
+#     -e wazuh_enrollment_token_file=/root/enroll.tok
+
+- name: SOC5 | Wazuh 5.0.0 Agent Installation and Enrollment
+  hosts: all
+  gather_facts: true
+  become: false
+  roles:
+    - role: precheck
+      tags:
+        - precheck
+
+    - role: wazuh_install
+      tags:
+        - install
+
+    - role: wazuh_enrollment
+      when: not (soc5_install_only | default(false) | bool)
+      tags:
+        - enroll
