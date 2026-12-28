@@ -1,0 +1,212 @@
+---
+# SOC5 Generic Declarative Configuration Engine Role
+#
+# Domain-agnostic transaction orchestrator:
+# 1. Compiles declarative YAML units + inventory overrides + policy on Controller.
+# 2. Stages any caller-supplied specialized pre-transform or staged-validator hooks into a
+#    private 0700 temp directory on the endpoint (always cleaned up in `always:`).
+# 3. Executes `config_engine.py` on the endpoint (in --check or apply mode) under an
+#    exclusive per-endpoint transaction lock with concurrency checks, policy guardrails,
+#    staged validation, atomic writes, and SHA-256 backup manifests.
+
+- name: ConfigEngine | Initialize transaction hook staging facts
+  ansible.builtin.set_fact:
+    _soc5_engine_needs_hook_dir: >-
+      {{
+        ((soc5_config_engine_pre_transforms | default([])) | length > 0)
+        or ((soc5_config_engine_staged_validator | default({})).script_src is defined)
+      }}
+    _soc5_engine_staged_pre_transforms: []
+    _soc5_engine_staged_validator: "{{ soc5_config_engine_staged_validator | default({}) }}"
+
+- name: ConfigEngine | Execute declarative configuration transaction with guaranteed hook cleanup
+  block:
+    - name: ConfigEngine | Create private 0700 temp directory for transaction hook scripts when needed
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: soc5-engine-hooks-
+      become: "{{ soc5_config_engine_become | bool }}"
+      check_mode: false
+      changed_when: false
+      register: _soc5_engine_hook_dir
+      when: _soc5_engine_needs_hook_dir | bool
+
+    - name: ConfigEngine | Enforce 0700 permissions on temporary hook directory
+      ansible.builtin.file:
+        path: "{{ _soc5_engine_hook_dir.path }}"
+        state: directory
+        mode: "0700"
+      become: "{{ soc5_config_engine_become | bool }}"
+      check_mode: false
+      changed_when: false
+      when: _soc5_engine_needs_hook_dir | bool
+
+    - name: ConfigEngine | Stage specialized pre-transform scripts into private 0700 hook directory
+      ansible.builtin.copy:
+        src: "{{ item.script_src }}"
+        dest: "{{ _soc5_engine_hook_dir.path }}/{{ item.id }}.py"
+        mode: "0700"
+      loop: "{{ soc5_config_engine_pre_transforms | default([]) }}"
+      loop_control:
+        label: "{{ item.id }}"
+      become: "{{ soc5_config_engine_become | bool }}"
+      check_mode: false
+      changed_when: false
+      when:
+        - _soc5_engine_needs_hook_dir | bool
+        - item.script_src is defined
+
+    - name: ConfigEngine | Build endpoint pre-transform descriptors
+      ansible.builtin.set_fact:
+        _soc5_engine_staged_pre_transforms: >-
+          {{
+            _soc5_engine_staged_pre_transforms + [{
+              'id': item.id,
+              'target_path': item.target_path,
+              'format': item.format | default('raw'),
+              'create_if_missing': item.create_if_missing | default(false),
+              'default_mode': item.default_mode | default(None),
+              'owner_reference': item.owner_reference | default(None),
+              'restart_required': item.restart_required | default(true),
+              'params': item.params | default({}),
+              'argv': [ansible_facts['python']['executable'], _soc5_engine_hook_dir.path ~ '/' ~ item.id ~ '.py']
+            }]
+          }}
+      loop: "{{ soc5_config_engine_pre_transforms | default([]) }}"
+      loop_control:
+        label: "{{ item.id }}"
+      when: _soc5_engine_needs_hook_dir | bool
+
+    - name: ConfigEngine | Stage pluggable staged-validator script into private 0700 hook directory
+      ansible.builtin.copy:
+        src: "{{ soc5_config_engine_staged_validator.script_src }}"
+        dest: "{{ _soc5_engine_hook_dir.path }}/staged_validator.py"
+        mode: "0700"
+      become: "{{ soc5_config_engine_become | bool }}"
+      check_mode: false
+      changed_when: false
+      when:
+        - _soc5_engine_needs_hook_dir | bool
+        - (soc5_config_engine_staged_validator | default({})).script_src is defined
+
+    - name: ConfigEngine | Build endpoint staged-validator descriptor
+      ansible.builtin.set_fact:
+        _soc5_engine_staged_validator:
+          argv:
+            - "{{ ansible_facts['python']['executable'] }}"
+            - "{{ _soc5_engine_hook_dir.path }}/staged_validator.py"
+          params: "{{ soc5_config_engine_staged_validator.params | default({}) }}"
+      when:
+        - _soc5_engine_needs_hook_dir | bool
+        - (soc5_config_engine_staged_validator | default({})).script_src is defined
+
+    - name: ConfigEngine | Assemble Controller-side catalog compilation request
+      ansible.builtin.set_fact:
+        _soc5_engine_compile_req:
+          catalog_dir: "{{ soc5_config_engine_catalog_dir }}"
+          policy_file: "{{ soc5_config_engine_policy_file }}"
+          selection_mode: "{{ soc5_config_engine_selection_mode | default('auto') }}"
+          select: "{{ soc5_config_engine_select }}"
+          select_extra: "{{ soc5_config_engine_select_extra }}"
+          exclude: "{{ soc5_config_engine_exclude }}"
+          overrides: "{{ soc5_config_engine_overrides }}"
+          dependency_mode: "{{ soc5_config_engine_dependency_mode }}"
+          allowed_roots: "{{ soc5_config_engine_allowed_roots }}"
+          enforce_security_locks: "{{ soc5_config_engine_enforce_security_locks | bool }}"
+          backup_root: "{{ soc5_config_engine_backup_root }}"
+          lock_file: "{{ soc5_config_engine_lock_file }}"
+          lock_timeout_seconds: "{{ soc5_config_engine_lock_timeout_seconds | float }}"
+          transaction_id: "{{ soc5_config_engine_transaction_id | default('') }}"
+          always_validate_staged: "{{ soc5_config_engine_always_validate_staged | default(false) | bool }}"
+          pre_transforms: "{{ _soc5_engine_staged_pre_transforms }}"
+          staged_validator: "{{ _soc5_engine_staged_validator }}"
+          host_context: >-
+            {{
+              {
+                'inventory_hostname': inventory_hostname,
+                'os_distribution': ansible_facts['distribution'],
+                'os_version': ansible_facts['distribution_version'],
+                'os_major_version': ansible_facts['distribution_major_version'],
+                'arch': ansible_facts['architecture']
+              } | combine(soc5_config_engine_host_context | default({}), recursive=True)
+            }}
+
+    - name: ConfigEngine | Compile declarative YAML catalog and policy on Controller
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ role_path }}/files/compile_plan.py"
+          - --request-b64
+          - "{{ _soc5_engine_compile_req | to_json | b64encode }}"
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _soc5_engine_compile_raw
+
+    - name: ConfigEngine | Parse compiled transaction plan
+      ansible.builtin.set_fact:
+        _soc5_engine_compile_out: "{{ _soc5_engine_compile_raw.stdout | from_json }}"
+      when: (_soc5_engine_compile_raw.stdout | default('') | trim) | length > 0
+
+    - name: ConfigEngine | Fail cleanly if catalog compilation or selection failed
+      ansible.builtin.fail:
+        msg: >-
+          Declarative catalog compilation failed for {{ inventory_hostname }}:
+          {{ _soc5_engine_compile_out.error | default(_soc5_engine_compile_raw.stderr | default('unknown error')) }}
+      when: >-
+        (_soc5_engine_compile_raw.rc != 0)
+        or (_soc5_engine_compile_out is not defined)
+        or (not (_soc5_engine_compile_out.ok | default(false) | bool))
+
+    - name: ConfigEngine | Execute declarative transaction on endpoint (supports --check and unified diffs)
+      ansible.builtin.script:
+        cmd: >-
+          config_engine.py
+          --plan-b64 "{{ _soc5_engine_compile_out.plan | to_json | b64encode }}"
+          {{ '--check' if ansible_check_mode else '' }}
+        executable: "{{ ansible_facts['python']['executable'] }}"
+      become: "{{ soc5_config_engine_become | bool }}"
+      check_mode: false
+      failed_when: false
+      register: _soc5_engine_exec_raw
+      changed_when: >-
+        (_soc5_engine_exec_raw.rc == 0)
+        and ((_soc5_engine_exec_raw.stdout | default('{}') | from_json).changed | default(false) | bool)
+
+    - name: ConfigEngine | Parse endpoint transaction result
+      ansible.builtin.set_fact:
+        soc5_config_engine_result: "{{ _soc5_engine_exec_raw.stdout | from_json }}"
+      when: (_soc5_engine_exec_raw.stdout | default('') | trim) | length > 0
+
+    - name: ConfigEngine | Fail cleanly if transaction validation, locking, policy, or apply failed
+      ansible.builtin.fail:
+        msg: >-
+          SOC5 configuration transaction FAILED on {{ inventory_hostname }}
+          (rc={{ _soc5_engine_exec_raw.rc }}):
+          {{ soc5_config_engine_result.error | default(_soc5_engine_exec_raw.stderr | default('unknown error')) }}
+          | staged_validation={{ soc5_config_engine_result.staged_validation | default({}) }}
+      when: >-
+        (_soc5_engine_exec_raw.rc != 0)
+        or (soc5_config_engine_result is not defined)
+        or (not (soc5_config_engine_result.ok | default(false) | bool))
+
+    - name: ConfigEngine | Display unified diffs when changes are detected
+      ansible.builtin.debug:
+        var: soc5_config_engine_result.diffs
+      when:
+        - (ansible_diff_mode | default(false) | bool) or (soc5_config_engine_show_diff | bool)
+        - soc5_config_engine_result.changed | default(false) | bool
+
+  always:
+    - name: ConfigEngine | Clean up temporary hook directory on endpoint
+      ansible.builtin.file:
+        path: "{{ _soc5_engine_hook_dir.path }}"
+        state: absent
+      become: "{{ soc5_config_engine_become | bool }}"
+      check_mode: false
+      changed_when: false
+      when:
+        - _soc5_engine_hook_dir is defined
+        - _soc5_engine_hook_dir.path is defined

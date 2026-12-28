@@ -1,0 +1,61 @@
+---
+api_version: soc5.policy/v1
+description: >-
+  SOC5 Wazuh 5.0.0 ownership guardrails and permanent security locks.
+  Enforces docs/CONFIGURATION-OWNERSHIP.md at runtime before and after rendering.
+
+xml_policies:
+  - target_suffix: "/etc/ossec.conf"
+    allowed_paths:
+      - "ossec_config/active-response"
+      - "ossec_config/agent-upgrade"
+      - "ossec_config/logging"
+      - "ossec_config/labels"
+      - "ossec_config/agent/config-profile"
+      - "ossec_config/agent/notify_time"
+      - "ossec_config/agent/auto_restart"
+      - "ossec_config/agent/stats_report"
+      - "ossec_config/agent/config_report"
+    forbidden_sections:
+      - syscheck
+      - wodle
+      - sca
+      - rootcheck
+      - localfile
+      - socket
+      - anti_tampering
+      - agent-info
+      - client
+      - client_buffer
+    protected_agent_children:
+      - manager
+      - ssl
+      - enrollment
+      - batch
+      - server
+      - disable-active-response
+      - local_ip
+      - time-reconnect
+      - ip_update_interval
+      - force_reconnect_interval
+      - crypto_method
+      - protocol
+    banned_patterns:
+      - '<\s*client\b'
+      - '<\s*client_buffer\b'
+      - '<\s*disable-active-response\b'
+      - '<\s*notification_wait_start\b'
+      - '<\s*notification_wait_max\b'
+      - '<\s*notification_wait_factor\b'
+      - 'name\s*=\s*["'']cis-cat["'']'
+      - 'name\s*=\s*["'']open-scap["'']'
+      - 'name\s*=\s*["'']osquery["'']'
+
+kv_policies:
+  - target_suffix: "/etc/local_internal_options.conf"
+    permanent_locks:
+      wazuh_modules.unmask_credentials: "0"
+    enforced_security_defaults:
+      sca.remote_commands: "0"
+      wazuh_command.remote_commands: "0"
+      logcollector.remote_commands: "0"

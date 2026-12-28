@@ -1,0 +1,74 @@
+---
+api_version: soc5.config/v1
+id: agent-upgrade-wpk
+description: >-
+  Keep native Wazuh Manager WPK upgrades and CA verification enabled.
+  Preserves existing or migrated custom <ca_store> entries unless ca_stores is explicitly overridden.
+domain: wazuh_local_config
+enabled_by_default: true
+restart_required: true
+validation_profile: wazuh_agent_xml
+target:
+  path: "{{ wazuh_agent_base_dir }}/etc/ossec.conf"
+  format: xml
+  create_if_missing: false
+dependencies: []
+conflicts: []
+parameters:
+  enabled: "yes"
+  ca_verification_enabled: "yes"
+  # Empty list preserves any existing or migrated custom <ca_store> entries,
+  # falling back to etc/wpk_root.pem only when no <ca_store> is present.
+  ca_stores: []
+operations:
+  - op: xml_ensure_absent
+    selector:
+      root: ossec_config
+      path: agent-upgrade
+      match_policy: all
+    children:
+      - notification_wait_start
+      - notification_wait_max
+      - notification_wait_factor
+
+  - op: xml_set_text
+    selector:
+      root: ossec_config
+      path: agent-upgrade
+      match_policy: last
+      create_in: last_root
+    child: enabled
+    value: "{{ parameters.enabled }}"
+    value_type: yes_no
+
+  - op: xml_set_text
+    selector:
+      root: ossec_config
+      path: agent-upgrade/ca_verification
+      match_policy: last
+      create_in: parent
+    child: enabled
+    value: "{{ parameters.ca_verification_enabled }}"
+    value_type: yes_no
+
+  - op: xml_replace_children
+    when: "{{ (parameters.ca_verification_enabled | string | lower) in ['yes', 'true', '1'] }}"
+    selector:
+      root: ossec_config
+      path: agent-upgrade/ca_verification
+      match_policy: last
+    child_tag: ca_store
+    items_schema: scalar
+    items: "{{ parameters.ca_stores }}"
+    preserve_existing_when_empty: true
+    fallback_items:
+      - "etc/wpk_root.pem"
+
+  - op: xml_ensure_absent
+    when: "{{ (parameters.ca_verification_enabled | string | lower) in ['no', 'false', '0'] }}"
+    selector:
+      root: ossec_config
+      path: agent-upgrade/ca_verification
+      match_policy: last
+    children:
+      - ca_store

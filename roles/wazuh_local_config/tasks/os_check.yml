@@ -1,0 +1,49 @@
+---
+# OS support and inventory OS group classification checks for roles/wazuh_local_config.
+# - Debian: matches on ansible_facts['distribution_major_version'] (supports all 13.x releases).
+# - Ubuntu: retains exact ansible_facts['distribution_version'] matching (24.04, 26.04).
+
+- name: LocalConfig | Resolve effective OS match version (major version for Debian, exact version for Ubuntu)
+  ansible.builtin.set_fact:
+    wazuh_local_config_os_match_version: "{{ (ansible_facts['distribution_major_version'] | string) if (ansible_facts['distribution'] == 'Debian') else (ansible_facts['distribution_version'] | string) }}"
+
+- name: LocalConfig | Verify supported operating system and architecture
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['distribution'] in wazuh_local_config_supported_os
+      - wazuh_local_config_os_match_version in wazuh_local_config_supported_os[ansible_facts['distribution']]
+      - ansible_facts['architecture'] in wazuh_local_config_supported_architectures
+    fail_msg: >-
+      Unsupported platform: {{ ansible_facts['distribution'] }}
+      {{ ansible_facts['distribution_version'] }}
+      (matched version '{{ wazuh_local_config_os_match_version }}', arch {{ ansible_facts['architecture'] }}).
+      Supported: {{ wazuh_local_config_supported_os }} / {{ wazuh_local_config_supported_architectures }}.
+    success_msg: >-
+      Platform supported: {{ ansible_facts['distribution'] }}
+      {{ ansible_facts['distribution_version'] }} ({{ ansible_facts['architecture'] }}).
+
+- name: LocalConfig | Evaluate inventory OS group classification compatibility
+  ansible.builtin.set_fact:
+    wazuh_local_config_inventory_os_vars_conflict: "{{ (soc5_expected_os_major_version is defined) and (soc5_expected_os_version is defined) }}"
+    wazuh_local_config_inventory_os_version_matches: "{{ ((ansible_facts['distribution_major_version'] | string) == (soc5_expected_os_major_version | string)) if (soc5_expected_os_major_version is defined) else (wazuh_local_config_os_match_version == (soc5_expected_os_version | string)) }}"
+  when:
+    - soc5_expected_os_distribution is defined
+    - soc5_expected_os_major_version is defined or soc5_expected_os_version is defined
+
+- name: LocalConfig | Verify host matches its inventory OS group classification
+  ansible.builtin.assert:
+    that:
+      - not (wazuh_local_config_inventory_os_vars_conflict | bool)
+      - ansible_facts['distribution'] == soc5_expected_os_distribution
+      - wazuh_local_config_inventory_os_version_matches | bool
+    fail_msg: >-
+      Inventory OS group mismatch on {{ inventory_hostname }}:
+      expected {{ soc5_expected_os_distribution }}
+      {{ soc5_expected_os_major_version | default(soc5_expected_os_version) }},
+      detected {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}
+      (major {{ ansible_facts['distribution_major_version'] }}).
+    success_msg: >-
+      Inventory OS group matches detected OS ({{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}).
+  when:
+    - soc5_expected_os_distribution is defined
+    - soc5_expected_os_major_version is defined or soc5_expected_os_version is defined

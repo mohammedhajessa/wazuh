@@ -1,0 +1,69 @@
+---
+# Default variables for roles/wazuh_local_config (Thin Wazuh 5.0.0 Coordinator)
+#
+# Delegates generic XML & KV declarative configuration processing to `roles/soc5_config_engine`.
+# Keeps specialized operations (WPK legacy CA migration, opt-in APT pin) strictly separate
+# from generic engine code while including them in the same transaction when selected together.
+
+# Supported OS platforms (inherits soc5_supported_os from inventory/group_vars/all/defaults.yml)
+wazuh_local_config_supported_os: "{{ soc5_supported_os | default({'Ubuntu': ['24.04', '26.04'], 'Debian': ['13']}) }}"
+wazuh_local_config_supported_architectures: "{{ soc5_supported_architectures | default(['x86_64', 'aarch64']) }}"
+
+# Declarative catalog & ownership/security guardrail policy
+# Empty defaults resolve automatically to `<repo_root>/configurations` from any playbook path.
+wazuh_local_config_catalog_dir: ""
+wazuh_local_config_policy_file: ""
+
+# Selection & inventory override interface (forwarded cleanly to soc5_config_engine)
+# - soc5_config_select: explicit list of unit IDs (empty = all enabled_by_default units)
+# - soc5_config_select_extra: additional opt-in unit IDs to enable
+# - soc5_config_exclude: unit IDs to exclude
+# - soc5_config_overrides: per-unit parameter overrides keyed by unit ID
+soc5_config_select: []
+soc5_config_select_extra: []
+soc5_config_exclude: []
+soc5_config_overrides: {}
+soc5_config_dependency_mode: "strict"
+wazuh_local_config_enforce_security_locks: true
+
+# Fail-closed staged validation prerequisite (verifies 4 `-c` daemons + mount-namespace `wazuh-modulesd -t`)
+wazuh_local_config_verify_staged_validator: true
+wazuh_local_config_always_validate_staged: false
+
+# Specialized operation 1: Legacy WPK CA migration from <active-response> to <agent-upgrade>
+# Values:
+# - auto (default): runs inside the same transaction ONLY when default baseline or
+#   active-response-posture / agent-upgrade-wpk is selected (never mutates ossec.conf when unrelated units run)
+# - always: always include in transaction (allows standalone WPK migration runs)
+# - never: disabled
+wazuh_local_config_wpk_ca_migration_mode: "auto"
+
+# Specialized operation 2: Opt-in APT upgrade protection pin for wazuh-agent
+# Values: unmanaged (default) | present | absent
+# Participates in the same transaction backup/rollback when enabled; NEVER restarts wazuh-agent.
+# Set wazuh_local_config_apt_only=true to apply/remove ONLY the APT pin with ZERO unrelated config changes.
+wazuh_local_config_apt_only: false
+wazuh_local_config_apt_protection_state: "unmanaged"
+wazuh_local_config_apt_pin_path: "/etc/apt/preferences.d/99-soc5-wazuh-agent"
+wazuh_local_config_apt_pin_priority: -1
+
+# Transaction locking (spans apply -> restart -> Core Validation -> rollback), backups, service lifecycle, Core Validation
+wazuh_local_config_backup_root: "{{ wazuh_agent_base_dir }}/backup/soc5-local-config"
+wazuh_local_config_lock_file: "/var/lock/soc5-config-engine.lock"
+wazuh_local_config_lock_timeout_seconds: 30
+wazuh_local_config_lease_ttl_seconds: 600
+wazuh_local_config_service_name: "wazuh-agent"
+wazuh_local_config_manage_service: true
+wazuh_local_config_allow_unenrolled_restart: false
+wazuh_local_config_run_core_validation: true
+wazuh_local_config_rollback_on_failure: true
+wazuh_local_config_connect_retries: 10
+wazuh_local_config_connect_delay: 2
+wazuh_local_config_show_diff: true
+
+# Privilege escalation & integration-test hooks (keep defaults in lab/production)
+wazuh_local_config_become: true
+wazuh_local_config_use_validation_role: true
+wazuh_local_config_core_check_telemetry: false
+wazuh_local_config_service_restart_command: ""
+wazuh_local_config_skip_dpkg_check: false

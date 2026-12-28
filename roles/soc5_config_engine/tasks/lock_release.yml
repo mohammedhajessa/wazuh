@@ -1,0 +1,24 @@
+---
+# Release cross-step per-endpoint transaction lease (only if owned by soc5_config_engine_transaction_id).
+
+- name: ConfigEngine Lock | Release exclusive per-endpoint transaction lease
+  ansible.builtin.script:
+    cmd: >-
+      config_engine.py
+      --release-lease "{{ soc5_config_engine_lock_file }}"
+      --transaction-id "{{ soc5_config_engine_transaction_id }}"
+      --lock-timeout "{{ soc5_config_engine_lock_timeout_seconds | default(30) }}"
+    executable: "{{ ansible_facts['python']['executable'] }}"
+  become: "{{ soc5_config_engine_become | default(true) | bool }}"
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _soc5_engine_lease_rel_raw
+
+- name: ConfigEngine Lock | Record lease release status
+  ansible.builtin.set_fact:
+    soc5_config_engine_lease_released: >-
+      {{
+        (_soc5_engine_lease_rel_raw.rc == 0)
+        and (((_soc5_engine_lease_rel_raw.stdout | default('{}') | from_json).ok | default(false)) | bool)
+      }}

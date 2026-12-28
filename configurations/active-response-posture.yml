@@ -1,0 +1,46 @@
+---
+api_version: soc5.config/v1
+id: active-response-posture
+description: Disable Wazuh Active Response locally on Linux endpoints by default.
+domain: wazuh_local_config
+enabled_by_default: true
+restart_required: true
+validation_profile: wazuh_agent_xml
+target:
+  path: "{{ wazuh_agent_base_dir }}/etc/ossec.conf"
+  format: xml
+  create_if_missing: false
+dependencies: []
+conflicts: []
+parameters:
+  disabled: "yes"
+  repeated_offenders: ""
+  remove_repeated_offenders: false
+operations:
+  - op: xml_set_text
+    selector:
+      root: ossec_config
+      path: active-response
+      match_policy: all
+      create_in: last_root
+    child: disabled
+    value: "{{ parameters.disabled }}"
+    value_type: yes_no
+
+  - op: xml_set_text
+    when: "{{ (parameters.repeated_offenders | string | trim | length > 0) and (not parameters.remove_repeated_offenders) }}"
+    selector:
+      root: ossec_config
+      path: active-response
+      match_policy: all
+    child: repeated_offenders
+    value: "{{ parameters.repeated_offenders }}"
+
+  - op: xml_ensure_absent
+    when: "{{ parameters.remove_repeated_offenders }}"
+    selector:
+      root: ossec_config
+      path: active-response
+      match_policy: all
+    children:
+      - repeated_offenders

@@ -1,0 +1,42 @@
+---
+api_version: soc5.config/v1
+id: local-internal-options-baseline
+description: >-
+  Approved Wazuh 5.0.0 local_internal_options.conf security baseline:
+  keeps rootcheck.max_pid=32768 pending benchmark, enforces 3x remote_commands=0,
+  and permanently locks wazuh_modules.unmask_credentials=0 while preserving comments and unmanaged keys.
+domain: wazuh_local_config
+enabled_by_default: true
+restart_required: true
+validation_profile: wazuh_internal_options
+target:
+  path: "{{ wazuh_agent_base_dir }}/etc/local_internal_options.conf"
+  format: kv
+  create_if_missing: true
+  owner_reference: "{{ wazuh_agent_base_dir }}/etc/ossec.conf"
+  managed_block_id: "SOC5-LOCAL-INTERNAL-OPTIONS-BASELINE"
+dependencies: []
+conflicts: []
+parameters:
+  rootcheck_max_pid: "32768"
+  sca_remote_commands: "0"
+  wazuh_command_remote_commands: "0"
+  logcollector_remote_commands: "0"
+  unmask_credentials: "0"
+operations:
+  - op: kv_set
+    key: rootcheck.max_pid
+    value: "{{ parameters.rootcheck_max_pid }}"
+    value_type: positive_int
+  - op: kv_set
+    key: sca.remote_commands
+    value: "{{ parameters.sca_remote_commands }}"
+  - op: kv_set
+    key: wazuh_command.remote_commands
+    value: "{{ parameters.wazuh_command_remote_commands }}"
+  - op: kv_set
+    key: logcollector.remote_commands
+    value: "{{ parameters.logcollector_remote_commands }}"
+  - op: kv_set
+    key: wazuh_modules.unmask_credentials
+    value: "{{ parameters.unmask_credentials }}"

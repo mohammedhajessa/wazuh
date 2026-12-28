@@ -1,0 +1,33 @@
+---
+# Acquire cross-step per-endpoint transaction lease spanning apply -> restart -> Core Validation -> rollback.
+
+- name: ConfigEngine Lock | Acquire exclusive per-endpoint transaction lease
+  ansible.builtin.script:
+    cmd: >-
+      config_engine.py
+      --acquire-lease "{{ soc5_config_engine_lock_file }}"
+      --transaction-id "{{ soc5_config_engine_transaction_id }}"
+      --lease-ttl "{{ soc5_config_engine_lease_ttl_seconds | default(600) }}"
+      --lock-timeout "{{ soc5_config_engine_lock_timeout_seconds | default(30) }}"
+    executable: "{{ ansible_facts['python']['executable'] }}"
+  become: "{{ soc5_config_engine_become | default(true) | bool }}"
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _soc5_engine_lease_acq_raw
+
+- name: ConfigEngine Lock | Parse lease acquisition result
+  ansible.builtin.set_fact:
+    soc5_config_engine_lease_acquired: >-
+      {{
+        (_soc5_engine_lease_acq_raw.rc == 0)
+        and (((_soc5_engine_lease_acq_raw.stdout | default('{}') | from_json).acquired | default(false)) | bool)
+      }}
+
+- name: ConfigEngine Lock | Fail cleanly if endpoint transaction lease could not be acquired
+  ansible.builtin.fail:
+    msg: >-
+      Failed to acquire per-endpoint transaction lease on {{ inventory_hostname }}
+      (lock_file={{ soc5_config_engine_lock_file }}, tx={{ soc5_config_engine_transaction_id }}):
+      {{ _soc5_engine_lease_acq_raw.stdout | default(_soc5_engine_lease_acq_raw.stderr | default('unknown error')) }}
+  when: not (soc5_config_engine_lease_acquired | bool)
