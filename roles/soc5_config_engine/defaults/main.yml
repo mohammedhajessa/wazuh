@@ -10,12 +10,6 @@ soc5_config_engine_catalog_dir: "{{ playbook_dir }}/../configurations"
 # Optional declarative `api_version: soc5.policy/v1` guardrail policy file on Controller (empty disables policy file)
 soc5_config_engine_policy_file: ""
 
-# Optional central policy exception registry (`api_version: soc5.policy_registry/v1`), approved IDs, and caller_ref
-# Callers can ONLY reference centrally approved exception IDs; inline exceptions are forbidden.
-soc5_config_engine_policy_exception_registry_file: ""
-soc5_config_engine_approved_policy_exception_ids: []
-soc5_config_engine_caller_ref: ""
-
 # Explicit selection of unit IDs (empty list = use enabled_by_default units + extra - exclude)
 # selection_mode: auto (default) | default | explicit | none (selects zero generic units)
 soc5_config_engine_selection_mode: "auto"

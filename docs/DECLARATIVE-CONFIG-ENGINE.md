@@ -72,7 +72,7 @@ Each file under `configurations/*.yml` defines:
 - **Select all default baseline units:** omit `soc5_config_select` (add opt-in units via `soc5_config_select_extra`, exclude via `soc5_config_exclude`)
 - **APT-only execution (zero unrelated config changes, zero service restart):** `-e wazuh_local_config_apt_only=true -e wazuh_local_config_apt_protection_state=present` (or `absent`)
 - **Batched host/group rollout:** `--limit <host_or_group> -e soc5_configure_serial=1`
-- **Future Slices (Features, Custom Scripts, External Tools):** Reuse `roles/soc5_config_engine` directly with domain-specific catalog directories, policies, and validators without duplicating parsing, overlap detection, locking, backups, or verified rollback.
+- **Remaining Local Configuration Gaps & Future Native Roles:** Documented (unimplemented) Wazuh 5.0 local-only configuration gaps (such as local `<localfile>` commands, `<wodle name="command">`, and `<socket>` while `*.remote_commands=0` stays locked) are tracked in `docs/CONFIGURATION-OWNERSHIP.md` Section 6. Future external tools (including Rustinel) and custom scripts use small, independent native Ansible roles (`apt`, `copy`, `template`, `systemd`) rather than a generic endpoint platform.
 
 ---
 

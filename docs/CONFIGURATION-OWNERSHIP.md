@@ -83,18 +83,36 @@ Ansible configuration tasks must **never** overwrite, delete, or commit these fi
 
 ---
 
-## 5. Phase 2 External Tools (Deferred — Modular Roles Under `playbooks/tools.yml`)
+## 5. Planned External Tools & Custom Scripts (Native Ansible Roles — Not Yet Implemented)
 
-External tools are **not** implemented during initial Phase 1 core rollout. When approved, each gets an independent Ansible role using existing Nexus APT sources, paired with Manager-side central configuration:
+External tools and custom scripts are **not** implemented during core rollout. When approved, each gets a small, independent native Ansible role using built-in modules (`apt`, `copy`, `template`, `file`, `systemd`) and existing endpoint APT repositories (without repository-specific enforcement or modifying `/etc/apt/sources.list*`):
 
-- **Auditd (`roles/tool_auditd/`):** Installs `auditd` from Nexus, manages `/etc/audit/rules.d/` coordinated with FIM who-data (avoid premature `-e 2` lock), pairs with Manager `cap-auditd` `<localfile>` for `/var/log/audit/audit.log`.
-- **YARA (`roles/tool_yara/`):** Installs `yara` from Nexus, deploys rules & active-response script to `/var/ossec/active-response/bin/` (`0750`), requires approved local `<active-response>` enabled + Manager FIM exclusions + Indexer Alerting monitor.
-- **ClamAV (`roles/tool_clamav/`):** Installs `clamav` from Nexus, configures internal offline signature updates, requires Manager FIM exclusions on `/var/lib/clamav` & quarantine paths **before** activation.
-- **Docker Listener (`roles/tool_docker/`):** Docker hosts only — offline PEP 668 Python venv + `dpkg` file trigger preserving `/var/ossec/wodles/docker/DockerListener` shebang across Manager WPK upgrades.
+- **Safety & Tagging Rules:**
+  - Never automatically remove shared OS packages (e.g., `auditd`) or stop externally managed services (e.g., `docker.service`).
+  - Use **component-specific operation tags** (e.g., `--tags rustinel_install`, `--tags rustinel_configure`, `--tags rustinel_update`) or independent playbooks — never combined tags like `--tags rustinel,update`, because Ansible tag selection uses **OR** semantics.
+- **Planned External Tools (`playbooks/tools.yml`):**
+  - **Auditd (`roles/tool_auditd/`):** Installs `auditd` from existing endpoint APT, manages `/etc/audit/rules.d/` coordinated with FIM who-data (avoid premature `-e 2` lock), pairs with Manager `<localfile>` for `/var/log/audit/audit.log`.
+  - **Docker Listener (`roles/tool_docker/`):** Docker hosts only — installs `python3-docker` (or offline PEP 668 venv if `docker`/`urllib3` compatibility requires it) without installing or controlling host `docker.service`.
+  - **YARA (`roles/tool_yara/`):** Installs `yara`, deploys rules and Active Response script to `/var/ossec/active-response/bin/` (`0750`), requires approved local `<active-response>` enabled + Manager FIM exclusions + Indexer Alerting monitor.
+  - **ClamAV (`roles/tool_clamav/`):** Installs `clamav`, configures offline signature updates, requires Manager FIM exclusions on `/var/lib/clamav` & quarantine paths before activation.
+  - **Rustinel (`roles/tool_rustinel/`):** Preserved in the approved external tools roadmap as an independent endpoint tool **alongside official Wazuh 5.0.0 Sigma and CTI/IOC detection**, without replacing or duplicating Wazuh Manager/Indexer detection pipelines.
 
 ---
 
-## 6. Deprecated Wazuh 4.x Options Banned from SOC5
+## 6. Documented Wazuh 5.0 Endpoint-Local Configuration Gaps (Not Yet Implemented)
+
+The following endpoint-local Wazuh 5.0.0 configurations cannot be managed via `agent.conf` (either ignored/rejected centrally or blocked while `*.remote_commands=0` remains locked) and are intentionally **documented only** until operationally required:
+
+1. **Local `<localfile>` command blocks** (`<log_format>command</log_format>` / `full_command`): blocked in `agent.conf` while `logcollector.remote_commands=0` is locked; requires an opt-in YAML unit + narrow `ossec_config/localfile` selector rule in `wazuh-5.0-guardrails.yml`.
+2. **Local `<wodle name="command">` blocks:** blocked in `agent.conf` while `wazuh_command.remote_commands=0` is locked; requires an opt-in YAML unit + narrow `name="command"` rule in `wazuh-5.0-guardrails.yml`.
+3. **Local `<socket>` definitions:** blocked in `agent.conf` while `logcollector.remote_commands=0` is locked (though central `<localfile><target>` can target a local `<socket>`).
+4. **Local custom SCA policy files (`/var/ossec/ruleset/sca/soc5_*.yml`):** required if custom SCA command checks (`c:...`) must run while `sca.remote_commands=0` stays locked; deploy via native `ansible.builtin.copy` (`0640 root:wazuh`) after verifying WPK upgrade retention.
+5. **Custom Active Response scripts (`/var/ossec/active-response/bin/`):** Wazuh Manager cannot distribute executable binaries/scripts via `shared/`; deploy via native `ansible.builtin.copy` (`0750 root:wazuh`) inside the specific tool role that requires them.
+6. **Custom WPK CA `.pem` file distribution & optional `wazuh-agent.service.d/` systemd drop-ins:** deploy via native `ansible.builtin.copy` (+ `systemd` daemon-reload) only if required.
+
+---
+
+## 7. Deprecated Wazuh 4.x Options Banned from SOC5
 
 Never introduce any of these into Ansible templates or Manager `agent.conf`:
 - `<client>`, `<client_buffer>`, `<protocol>`, `<max_retries>`, `<retry_interval>`, `<time-reconnect>`, `<ip_update_interval>`, `<force_reconnect_interval>`, `<crypto_method>`, `<local_ip>`
