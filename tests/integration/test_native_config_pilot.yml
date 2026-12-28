@@ -225,11 +225,11 @@
             wazuh_local_config_skip_dpkg_check: true
             wazuh_local_config_run_core_validation: false
             wazuh_local_config_service_restart_command: "true"
-            soc5_configurations_base: ["active-response-posture"]
+            soc5_configurations_base: ["active-response"]
             soc5_configurations_os: ["logging"]
             soc5_configurations_class: ["internal-options"]
-            soc5_configurations_env: ["agent-upgrade-wpk"]
-            soc5_configurations_exclude: ["agent-upgrade-wpk"]
+            soc5_configurations_env: ["agent-upgrade"]
+            soc5_configurations_exclude: ["agent-upgrade"]
             ansible_facts:
               distribution: "Ubuntu"
               distribution_version: "24.04"
@@ -241,10 +241,10 @@
         - name: Scenario 3 | Assert additive selection combined all non-excluded dimensions without silent overwrite
           ansible.builtin.assert:
             that:
-              - "'active-response-posture' in wazuh_local_config_summary.selected_units"
+              - "'active-response' in wazuh_local_config_summary.selected_units"
               - "'logging' in wazuh_local_config_summary.selected_units"
               - "'internal-options' in wazuh_local_config_summary.selected_units"
-              - "'agent-upgrade-wpk' not in wazuh_local_config_summary.selected_units"
+              - "'agent-upgrade' not in wazuh_local_config_summary.selected_units"
               - wazuh_local_config_summary.resolved_sources['internal-options'].path == 'common/internal-options.conf'
               - wazuh_local_config_summary.resolved_sources['logging'].path == 'ubuntu24/logging.xml'
 
@@ -260,7 +260,7 @@
               - "'rootcheck.max_pid=32768' in (_s3_lio.content | b64decode)"
               - "'wazuh_modules.unmask_credentials=0' in (_s3_lio.content | b64decode)"
 
-        - name: Scenario 3 | Verify zero-diff idempotency when legacy local-internal-options-baseline runs after native
+        - name: Scenario 3 | Verify strict idempotency when native internal-options runs again
           ansible.builtin.include_role:
             name: wazuh_local_config
           vars:
@@ -272,7 +272,7 @@
             wazuh_local_config_skip_dpkg_check: true
             wazuh_local_config_run_core_validation: false
             wazuh_local_config_service_restart_command: "true"
-            soc5_config_select: ["local-internal-options-baseline"]
+            soc5_config_select: ["internal-options"]
             ansible_facts:
               distribution: "Ubuntu"
               distribution_version: "24.04"
@@ -281,7 +281,7 @@
               python:
                 executable: "{{ ansible_playbook_python }}"
 
-        - name: Scenario 3 | Assert legacy baseline produced zero changes after native internal-options.conf
+        - name: Scenario 3 | Assert repeat native internal-options run produced zero changes
           ansible.builtin.assert:
             that:
               - not (wazuh_local_config_summary.config_changed | bool)

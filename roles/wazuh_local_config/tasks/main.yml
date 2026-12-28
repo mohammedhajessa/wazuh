@@ -283,8 +283,6 @@
             (wazuh_local_config_wpk_ca_migration_mode == 'auto')
             and (
               (_wazuh_lc_selection_mode == 'auto')
-              or ('agent-upgrade-wpk' in _wazuh_lc_effective_select)
-              or ('active-response-posture' in _wazuh_lc_effective_select)
               or ('agent-upgrade' in _wazuh_lc_effective_select)
               or ('active-response' in _wazuh_lc_effective_select)
             )

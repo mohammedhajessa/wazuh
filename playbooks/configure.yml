@@ -5,25 +5,26 @@
 # configuration unit selection (`soc5_config_select` / `soc5_config_overrides`), and
 # optional batched deployment (`-e soc5_configure_serial=1` or `'20%'`):
 #   1. precheck            (--tags precheck)   Read-only OS, APT & 4-file identity safety check
-#   2. wazuh_local_config  (--tags configure)  Declarative `configurations/*.yml` via `soc5_config_engine`
-#                                              + fail-closed isolated staged validation + selection-aware
-#                                              Core Validation (Layers 1-4) + Verified Rollback
+#   2. wazuh_local_config  (--tags configure)  Native XML/CONF configurations under `configurations/`
+#                                              via `soc5_config_engine` + fail-closed isolated staged
+#                                              validation + Core Validation (Layers 1-4) + Verified Rollback
 #   3. wazuh_validation    (--tags validate)   Optional full 5-layer read-only validation report
 #
 # Usage examples:
 #   # Dry-run with unified diff & isolated staged validation (zero writes, zero restart):
 #   ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 --check --diff
 #
-#   # Apply all enabled-by-default baseline configurations:
+#   # Apply all enabled-by-default native baseline configurations (active-response, agent-upgrade, internal-options):
 #   ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01
 #
-#   # Apply a SINGLE independent configuration unit (zero impact on unrelated settings):
+#   # Apply a SINGLE independent configuration component (zero impact on unrelated settings):
 #   ansible-playbook playbooks/configure.yml --limit lab-debian13-01 \
-#     -e '{"soc5_config_select": ["active-response-posture"]}'
+#     -e '{"soc5_config_select": ["active-response"]}'
 #
-#   # Apply multiple selected units with per-unit parameter overrides:
+#   # Apply multiple selected native components with an explicit group override:
 #   ansible-playbook playbooks/configure.yml --limit staging -e soc5_configure_serial=1 \
-#     -e '{"soc5_config_select": ["active-response-posture", "agent-labels"], "soc5_config_overrides": {"agent-labels": {"state": "present", "items": [{"key": "env", "value": "staging"}]}}}'
+#     -e soc5_config_group_override=staging \
+#     -e '{"soc5_config_select": ["active-response", "logging", "labels"]}'
 #
 #   # Opt-in APT upgrade protection pin ONLY (ZERO unrelated config changes, NEVER restarts wazuh-agent):
 #   ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 --tags configure \

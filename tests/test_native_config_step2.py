@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Unit & migration equivalence tests for Step 2 native XML adapters.
+"""Unit tests for Step 2 native XML configuration components.
 
-Verifies byte-for-byte equivalence, cross-run idempotency, 5-tier precedence,
-security guardrails, WPK CA preservation, and explicit removal for:
-  - active-response   (common/active-response.xml <-> active-response-posture.yml)
-  - labels            (common/labels.xml          <-> agent-labels.yml)
-  - agent-local-flags (common/agent-local-flags.xml <-> agent-local-flags.yml)
-  - agent-upgrade     (common/agent-upgrade.xml   <-> agent-upgrade-wpk.yml)
+Verifies behavior, idempotency, 5-tier precedence, ownership-safe deferred removal,
+WPK CA preservation, default baseline auto-selection, and security guardrails for:
+  - active-response   (configurations/common/active-response.xml)
+  - labels            (configurations/common/labels.xml)
+  - agent-local-flags (configurations/common/agent-local-flags.xml)
+  - agent-upgrade     (configurations/common/agent-upgrade.xml)
 """
 
 from __future__ import annotations
@@ -57,6 +57,7 @@ FIXTURE_OSSEC = textwrap.dedent(
         <batch>
           <max_events>500</max_events>
         </batch>
+        <config-profile>debian, debian13</config-profile>
       </agent>
 
       <syscheck>
@@ -178,45 +179,30 @@ class TestNativeConfigStep2Migration(unittest.TestCase):
             content = fh.read()
         return compiled, res, content
 
-    def test_active_response_equivalence_cross_idempotency_and_validation(self) -> None:
-        ep_leg = self._make_endpoint("ar_leg")
-        ep_nat = self._make_endpoint("ar_nat")
+    def test_active_response_native_apply_override_idempotency_and_validation(self) -> None:
+        ep = self._make_endpoint("ar_nat")
+        comp, res, out = self._run(ep, select=["active-response"])
+        self.assertEqual(comp["resolved_sources"]["active-response"]["tier"], "common")
+        self.assertEqual(comp["resolved_sources"]["active-response"]["path"], "common/active-response.xml")
+        self.assertTrue(res["changed"])
+        self.assertIn("<disabled>yes</disabled>", out)
+        self.assertIn("<repeated_offenders>30,60</repeated_offenders>", out)
 
-        _, res_leg, out_leg = self._run(ep_leg, select=["active-response-posture"])
-        comp_nat, res_nat, out_nat = self._run(ep_nat, select=["active-response"])
+        # Idempotent 2nd run
+        _, res2, _ = self._run(ep, select=["active-response"])
+        self.assertFalse(res2["changed"])
 
-        self.assertEqual(comp_nat["resolved_sources"]["active-response"]["tier"], "common")
-        self.assertEqual(comp_nat["resolved_sources"]["active-response"]["path"], "common/active-response.xml")
-        self.assertTrue(res_leg["changed"])
-        self.assertTrue(res_nat["changed"])
-        self.assertEqual(out_nat, out_leg)
-        self.assertIn("<disabled>yes</disabled>", out_nat)
-        self.assertIn("<repeated_offenders>30,60</repeated_offenders>", out_nat)
-
-        # Cross-run idempotency: running native after legacy (and legacy after native) produces changed=False
-        _, res_cross1, _ = self._run(ep_leg, select=["active-response"])
-        _, res_cross2, _ = self._run(ep_nat, select=["active-response-posture"])
-        self.assertFalse(res_cross1["changed"])
-        self.assertFalse(res_cross2["changed"])
-
-        # Custom override with repeated_offenders matches legacy override byte-for-byte
+        # Group override with repeated_offenders
         cat = os.path.join(self.tmp.name, "ar_cat")
         shutil.copytree(REAL_CATALOG_DIR, cat)
         os.makedirs(os.path.join(cat, "groups", "edge"), exist_ok=True)
         with open(os.path.join(cat, "groups", "edge", "active-response.xml"), "w", encoding="utf-8") as fh:
             fh.write("<active-response><disabled>no</disabled><repeated_offenders>15,45,90</repeated_offenders></active-response>\n")
-
-        ep_leg2 = self._make_endpoint("ar_leg2")
-        ep_nat2 = self._make_endpoint("ar_nat2")
-        _, _, out_leg2 = self._run(
-            ep_leg2,
-            catalog_dir=cat,
-            select=["active-response-posture"],
-            overrides={"active-response-posture": {"disabled": "no", "repeated_offenders": "15,45,90"}},
-        )
-        comp_nat2, _, out_nat2 = self._run(ep_nat2, catalog_dir=cat, select=["active-response"], group_override="edge")
-        self.assertEqual(comp_nat2["resolved_sources"]["active-response"]["tier"], "group")
-        self.assertEqual(out_nat2, out_leg2)
+        comp_grp, res_grp, out_grp = self._run(ep, catalog_dir=cat, select=["active-response"], group_override="edge")
+        self.assertEqual(comp_grp["resolved_sources"]["active-response"]["tier"], "group")
+        self.assertTrue(res_grp["changed"])
+        self.assertIn("<disabled>no</disabled>", out_grp)
+        self.assertIn("<repeated_offenders>15,45,90</repeated_offenders>", out_grp)
 
         # Validation guardrails
         bad_cat = os.path.join(self.tmp.name, "ar_bad")
@@ -233,34 +219,19 @@ class TestNativeConfigStep2Migration(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compiler.compile_catalog_plan({"catalog_dir": bad_cat, "select": ["active-response"], "host_context": {}})
 
-        # Conflicting alias & non-removable posture
         with self.assertRaises(ValueError):
             compiler.compile_catalog_plan(
-                {
-                    "catalog_dir": REAL_CATALOG_DIR,
-                    "select": ["active-response", "active-response-posture"],
-                    "host_context": {"wazuh_agent_base_dir": "/var/ossec"},
-                }
-            )
-        with self.assertRaises(ValueError):
-            compiler.compile_catalog_plan(
-                {
-                    "catalog_dir": REAL_CATALOG_DIR,
-                    "remove": ["active-response"],
-                    "host_context": {"wazuh_agent_base_dir": "/var/ossec"},
-                }
+                {"catalog_dir": REAL_CATALOG_DIR, "remove": ["active-response"], "host_context": {"wazuh_agent_base_dir": "/var/ossec"}}
             )
 
-    def test_labels_equivalence_noop_default_removal_and_validation(self) -> None:
-        # Default common/labels.xml is an opt-in no-op (zero changes, does not inject empty <labels>)
-        ep_noop = self._make_endpoint("lbl_noop")
-        comp_noop, res_noop, out_noop = self._run(ep_noop, select=["labels"])
+    def test_labels_noop_default_group_override_deferred_removal_and_validation(self) -> None:
+        ep = self._make_endpoint("lbl_nat")
+        comp_noop, res_noop, out_noop = self._run(ep, select=["labels"])
         self.assertEqual(comp_noop["resolved_sources"]["labels"]["path"], "common/labels.xml")
         self.assertFalse(res_noop["changed"])
         self.assertEqual(out_noop, FIXTURE_OSSEC)
         self.assertNotIn("<labels>", out_noop)
 
-        # Override with labels matches legacy agent-labels byte-for-byte
         cat = os.path.join(self.tmp.name, "lbl_cat")
         shutil.copytree(REAL_CATALOG_DIR, cat)
         os.makedirs(os.path.join(cat, "groups", "staging"), exist_ok=True)
@@ -272,41 +243,21 @@ class TestNativeConfigStep2Migration(unittest.TestCase):
                 '</labels>\n'
             )
 
-        ep_leg = self._make_endpoint("lbl_leg")
-        ep_nat = self._make_endpoint("lbl_nat")
-        _, _, out_leg = self._run(
-            ep_leg,
-            catalog_dir=cat,
-            select=["agent-labels"],
-            overrides={
-                "agent-labels": {
-                    "state": "present",
-                    "items": [
-                        {"key": "env", "value": "staging", "hidden": "no"},
-                        {"key": "role", "value": "app-server"},
-                    ],
-                }
-            },
-        )
-        comp_nat, _, out_nat = self._run(ep_nat, catalog_dir=cat, select=["labels"], group_override="staging")
-        self.assertEqual(comp_nat["resolved_sources"]["labels"]["tier"], "group")
-        self.assertEqual(out_nat, out_leg)
+        comp_grp, res_grp, out_grp = self._run(ep, catalog_dir=cat, select=["labels"], group_override="staging")
+        self.assertEqual(comp_grp["resolved_sources"]["labels"]["tier"], "group")
+        self.assertTrue(res_grp["changed"])
+        self.assertIn('<label key="env" hidden="no">staging</label>', out_grp)
+        self.assertIn('<label key="role">app-server</label>', out_grp)
 
-        # Cross-run idempotency
-        _, res_cross, _ = self._run(ep_leg, catalog_dir=cat, select=["labels"], group_override="staging")
-        self.assertFalse(res_cross["changed"])
+        # Idempotent 2nd run
+        _, res_idem, _ = self._run(ep, catalog_dir=cat, select=["labels"], group_override="staging")
+        self.assertFalse(res_idem["changed"])
 
-        # Explicit removal of labels is deferred (cannot guarantee ownership of pre-existing <label> entries)
+        # Deferred removal & fail-closed native override
         with self.assertRaisesRegex(ValueError, "deferred"):
             compiler.compile_catalog_plan(
-                {
-                    "catalog_dir": cat,
-                    "remove": ["labels"],
-                    "host_context": {"wazuh_agent_base_dir": "/var/ossec"},
-                }
+                {"catalog_dir": cat, "remove": ["labels"], "host_context": {"wazuh_agent_base_dir": "/var/ossec"}}
             )
-
-        # Passing soc5_config_overrides for native-only ID 'labels' fails closed (never silently ignored)
         with self.assertRaisesRegex(ValueError, "Unsupported soc5_config_overrides"):
             compiler.compile_catalog_plan(
                 {
@@ -332,40 +283,19 @@ class TestNativeConfigStep2Migration(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compiler.compile_catalog_plan({"catalog_dir": bad_cat, "select": ["labels"], "host_context": {}})
 
-        with self.assertRaises(ValueError):
-            compiler.compile_catalog_plan(
-                {
-                    "catalog_dir": REAL_CATALOG_DIR,
-                    "select": ["labels", "agent-labels"],
-                    "host_context": {"wazuh_agent_base_dir": "/var/ossec"},
-                }
-            )
-        with self.assertRaises(ValueError):
-            compiler.compile_catalog_plan(
-                {
-                    "catalog_dir": REAL_CATALOG_DIR,
-                    "select": ["agent-labels"],
-                    "remove": ["labels"],
-                    "host_context": {"wazuh_agent_base_dir": "/var/ossec"},
-                }
-            )
-
-    def test_agent_local_flags_equivalence_protection_legacy_override_and_removal(self) -> None:
-        # Default common/agent-local-flags.xml is an opt-in no-op
-        ep_noop = self._make_endpoint("alf_noop")
-        comp_noop, res_noop, out_noop = self._run(ep_noop, select=["agent-local-flags"])
+    def test_agent_local_flags_host_override_protection_and_deferred_removal(self) -> None:
+        ep = self._make_endpoint("alf_nat")
+        comp_noop, res_noop, out_noop = self._run(ep, select=["agent-local-flags"])
         self.assertEqual(comp_noop["resolved_sources"]["agent-local-flags"]["path"], "common/agent-local-flags.xml")
         self.assertFalse(res_noop["changed"])
         self.assertEqual(out_noop, FIXTURE_OSSEC)
 
-        # Host native XML matches legacy YAML + overrides byte-for-byte
         cat = os.path.join(self.tmp.name, "alf_cat")
         shutil.copytree(REAL_CATALOG_DIR, cat)
         os.makedirs(os.path.join(cat, "hosts", "web-01"), exist_ok=True)
         with open(os.path.join(cat, "hosts", "web-01", "agent-local-flags.xml"), "w", encoding="utf-8") as fh:
             fh.write(
                 "<agent>\n"
-                "  <config-profile>ubuntu, web</config-profile>\n"
                 "  <notify_time>15</notify_time>\n"
                 "  <auto_restart>yes</auto_restart>\n"
                 "  <stats_report>\n"
@@ -379,90 +309,23 @@ class TestNativeConfigStep2Migration(unittest.TestCase):
                 "</agent>\n"
             )
 
-        legacy_overrides = {
-            "agent-local-flags": {
-                "config_profile": "ubuntu, web",
-                "notify_time": "15",
-                "auto_restart": "yes",
-                "stats_report_enabled": "yes",
-                "stats_report_interval": "10m",
-                "config_report_enabled": "no",
-                "config_report_interval": "30m",
-            }
-        }
-
-        ep_leg = self._make_endpoint("alf_leg")
-        ep_nat = self._make_endpoint("alf_nat")
-
-        # Legacy caller on host WITHOUT host native file falls back cleanly to agent-local-flags.yml
-        comp_leg, res_leg, out_leg = self._run(
-            ep_leg,
-            catalog_dir=cat,
-            hostname="other-host",
-            select=["agent-local-flags"],
-            overrides=legacy_overrides,
-        )
-        self.assertEqual(comp_leg["resolved_sources"]["agent-local-flags"]["tier"], "legacy_yaml")
-        self.assertTrue(res_leg["changed"])
-
-        # Native host file on web-01
-        comp_nat, res_nat, out_nat = self._run(
-            ep_nat,
-            catalog_dir=cat,
-            hostname="web-01",
-            select=["agent-local-flags"],
-        )
+        comp_nat, res_nat, out_nat = self._run(ep, catalog_dir=cat, hostname="web-01", select=["agent-local-flags"])
         self.assertEqual(comp_nat["resolved_sources"]["agent-local-flags"]["tier"], "host")
         self.assertTrue(res_nat["changed"])
-        self.assertEqual(out_nat, out_leg)
-        # Protected <agent> children completely untouched
+        self.assertIn("<notify_time>15</notify_time>", out_nat)
+        self.assertIn("<auto_restart>yes</auto_restart>", out_nat)
+        # Vendor <config-profile> and protected <agent> children preserved
+        self.assertIn("<config-profile>debian, debian13</config-profile>", out_nat)
         self.assertIn("<endpoint>192.168.123.193:1517/wazuh-manager/</endpoint>", out_nat)
         self.assertIn("<verify_host>yes</verify_host>", out_nat)
         self.assertIn("<enrollment>", out_nat)
         self.assertIn("<batch>", out_nat)
 
-        # Dual specification (explicit host native file + legacy soc5_config_overrides) fails closed
-        with self.assertRaises(ValueError):
-            compiler.compile_catalog_plan(
-                {
-                    "catalog_dir": cat,
-                    "select": ["agent-local-flags"],
-                    "overrides": legacy_overrides,
-                    "host_context": {
-                        "inventory_hostname": "web-01",
-                        "os_distribution": "Ubuntu",
-                        "os_version": "26.04",
-                        "wazuh_agent_base_dir": "/var/ossec",
-                    },
-                }
-            )
-
-        # Explicit removal of agent-local-flags is deferred (protects vendor-installed <config-profile>)
+        # Deferred removal protects vendor-installed <config-profile>
         with self.assertRaisesRegex(ValueError, "deferred"):
             compiler.compile_catalog_plan(
-                {
-                    "catalog_dir": cat,
-                    "remove": ["agent-local-flags"],
-                    "host_context": {"wazuh_agent_base_dir": "/var/ossec"},
-                }
+                {"catalog_dir": cat, "remove": ["agent-local-flags"], "host_context": {"wazuh_agent_base_dir": "/var/ossec"}}
             )
-
-        # Alias-aware exclude: excluding native 'active-response' excludes legacy 'active-response-posture' in auto mode
-        comp_excl = compiler.compile_catalog_plan(
-            {
-                "catalog_dir": REAL_CATALOG_DIR,
-                "exclude": ["active-response"],
-                "host_context": {
-                    "os_distribution": "Ubuntu",
-                    "os_version": "26.04",
-                    "os_major_version": "26",
-                    "arch": "x86_64",
-                    "wazuh_agent_base_dir": "/var/ossec",
-                },
-            }
-        )
-        self.assertNotIn("active-response-posture", comp_excl["plan"]["selected_ids"])
-        self.assertIn("agent-upgrade-wpk", comp_excl["plan"]["selected_ids"])
 
         # Ownership & schema guardrails: protected <agent> children MUST fail closed
         bad_cat = os.path.join(self.tmp.name, "alf_bad")
@@ -482,28 +345,20 @@ class TestNativeConfigStep2Migration(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compiler.compile_catalog_plan({"catalog_dir": bad_cat, "select": ["agent-local-flags"], "host_context": {}})
 
-    def test_agent_upgrade_equivalence_wpk_ca_preservation_and_validation(self) -> None:
-        # Case A: Fresh ossec.conf without <ca_store> -> falls back to etc/wpk_root.pem identically to legacy
-        ep_leg = self._make_endpoint("au_leg")
-        ep_nat = self._make_endpoint("au_nat")
-        _, _, out_leg = self._run(ep_leg, select=["agent-upgrade-wpk"])
-        comp_nat, _, out_nat = self._run(ep_nat, select=["agent-upgrade"])
-        self.assertEqual(comp_nat["resolved_sources"]["agent-upgrade"]["path"], "common/agent-upgrade.xml")
-        self.assertEqual(out_nat, out_leg)
-        self.assertIn("<ca_store>etc/wpk_root.pem</ca_store>", out_nat)
+    def test_agent_upgrade_wpk_ca_preservation_and_validation(self) -> None:
+        # Case A: Fresh ossec.conf without <ca_store> -> falls back to etc/wpk_root.pem
+        ep = self._make_endpoint("au_nat")
+        comp, _, out = self._run(ep, select=["agent-upgrade"])
+        self.assertEqual(comp["resolved_sources"]["agent-upgrade"]["path"], "common/agent-upgrade.xml")
+        self.assertIn("<ca_store>etc/wpk_root.pem</ca_store>", out)
 
         # Case B: Legacy WPK CA migration + custom <ca_store> preservation + banned 4.x notification_wait_* cleanup
-        ep_mig_leg = self._make_endpoint("au_mig_leg", ossec_text=FIXTURE_LEGACY_WPK_OSSEC)
-        ep_mig_nat = self._make_endpoint("au_mig_nat", ossec_text=FIXTURE_LEGACY_WPK_OSSEC)
-        wpk_pt_leg = [{"id": "wpk_ca_migration", "target_path": ep_mig_leg["ossec"], "format": "xml", "restart_required": True, "argv": [sys.executable, WPK_MIG_PATH]}]
-        wpk_pt_nat = [{"id": "wpk_ca_migration", "target_path": ep_mig_nat["ossec"], "format": "xml", "restart_required": True, "argv": [sys.executable, WPK_MIG_PATH]}]
-
-        _, _, mig_out_leg = self._run(ep_mig_leg, select=["agent-upgrade-wpk"], pre_transforms=wpk_pt_leg)
-        _, _, mig_out_nat = self._run(ep_mig_nat, select=["agent-upgrade"], pre_transforms=wpk_pt_nat)
-        self.assertEqual(mig_out_nat, mig_out_leg)
-        self.assertIn("<ca_store>etc/custom_wpk_ca.pem</ca_store>", mig_out_nat)
-        self.assertNotIn("etc/wpk_root.pem", mig_out_nat)
-        self.assertNotIn("notification_wait_start", mig_out_nat)
+        ep_mig = self._make_endpoint("au_mig", ossec_text=FIXTURE_LEGACY_WPK_OSSEC)
+        wpk_pt = [{"id": "wpk_ca_migration", "target_path": ep_mig["ossec"], "format": "xml", "restart_required": True, "argv": [sys.executable, WPK_MIG_PATH]}]
+        _, _, mig_out = self._run(ep_mig, select=["agent-upgrade"], pre_transforms=wpk_pt)
+        self.assertIn("<ca_store>etc/custom_wpk_ca.pem</ca_store>", mig_out)
+        self.assertNotIn("etc/wpk_root.pem", mig_out)
+        self.assertNotIn("notification_wait_start", mig_out)
 
         # Case C: Explicit custom <ca_store> override & ca_verification disabled
         cat = os.path.join(self.tmp.name, "au_cat")
@@ -528,27 +383,10 @@ class TestNativeConfigStep2Migration(unittest.TestCase):
                 "</agent-upgrade>\n"
             )
 
-        ep_ov_leg = self._make_endpoint("au_ov_leg")
-        ep_ov_nat = self._make_endpoint("au_ov_nat")
-        _, _, ov_leg = self._run(
-            ep_ov_leg,
-            catalog_dir=cat,
-            select=["agent-upgrade-wpk"],
-            overrides={"agent-upgrade-wpk": {"ca_stores": ["etc/corp_wpk_ca.pem"]}},
-        )
-        _, _, ov_nat = self._run(ep_ov_nat, catalog_dir=cat, select=["agent-upgrade"], group_override="corp")
-        self.assertEqual(ov_nat, ov_leg)
-        self.assertIn("<ca_store>etc/corp_wpk_ca.pem</ca_store>", ov_nat)
-
-        _, _, nv_leg = self._run(
-            ep_ov_leg,
-            catalog_dir=cat,
-            select=["agent-upgrade-wpk"],
-            overrides={"agent-upgrade-wpk": {"ca_verification_enabled": "no"}},
-        )
-        _, _, nv_nat = self._run(ep_ov_nat, catalog_dir=cat, select=["agent-upgrade"], group_override="noverify")
-        self.assertEqual(nv_nat, nv_leg)
-        self.assertNotIn("<ca_store>", nv_nat)
+        _, _, ov_out = self._run(ep, catalog_dir=cat, select=["agent-upgrade"], group_override="corp")
+        self.assertIn("<ca_store>etc/corp_wpk_ca.pem</ca_store>", ov_out)
+        _, _, nv_out = self._run(ep, catalog_dir=cat, select=["agent-upgrade"], group_override="noverify")
+        self.assertNotIn("<ca_store>", nv_out)
 
         # Validation guardrails
         bad_cat = os.path.join(self.tmp.name, "au_bad")
@@ -566,52 +404,39 @@ class TestNativeConfigStep2Migration(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             compiler.compile_catalog_plan(
-                {
-                    "catalog_dir": REAL_CATALOG_DIR,
-                    "select": ["agent-upgrade", "agent-upgrade-wpk"],
-                    "host_context": {"wazuh_agent_base_dir": "/var/ossec"},
-                }
-            )
-        with self.assertRaises(ValueError):
-            compiler.compile_catalog_plan(
-                {
-                    "catalog_dir": REAL_CATALOG_DIR,
-                    "remove": ["agent-upgrade"],
-                    "host_context": {"wazuh_agent_base_dir": "/var/ossec"},
-                }
+                {"catalog_dir": REAL_CATALOG_DIR, "remove": ["agent-upgrade"], "host_context": {"wazuh_agent_base_dir": "/var/ossec"}}
             )
 
-    def test_full_native_baseline_byte_identical_to_legacy_baseline(self) -> None:
-        """Full 3-component native baseline matches Slice 4 default legacy baseline byte-for-byte on ossec.conf & LIO."""
-        ep_leg = self._make_endpoint("full_leg", ossec_text=FIXTURE_LEGACY_WPK_OSSEC)
-        ep_nat = self._make_endpoint("full_nat", ossec_text=FIXTURE_LEGACY_WPK_OSSEC)
+    def test_default_auto_baseline_uses_native_files_and_supports_exclude(self) -> None:
+        """Default auto selection resolves native active-response, agent-upgrade, and internal-options."""
+        ep = self._make_endpoint("auto_base", ossec_text=FIXTURE_LEGACY_WPK_OSSEC)
+        wpk_pt = [{"id": "wpk_ca_migration", "target_path": ep["ossec"], "format": "xml", "restart_required": True, "argv": [sys.executable, WPK_MIG_PATH]}]
 
-        wpk_leg = [{"id": "wpk_ca_migration", "target_path": ep_leg["ossec"], "format": "xml", "restart_required": True, "argv": [sys.executable, WPK_MIG_PATH]}]
-        wpk_nat = [{"id": "wpk_ca_migration", "target_path": ep_nat["ossec"], "format": "xml", "restart_required": True, "argv": [sys.executable, WPK_MIG_PATH]}]
+        comp, res, ossec_out = self._run(ep, select=[], pre_transforms=wpk_pt)
+        self.assertEqual(comp["plan"]["selected_ids"], ["active-response", "agent-upgrade", "internal-options"])
+        self.assertEqual(comp["resolved_sources"]["active-response"]["path"], "common/active-response.xml")
+        self.assertEqual(comp["resolved_sources"]["agent-upgrade"]["path"], "common/agent-upgrade.xml")
+        self.assertEqual(comp["resolved_sources"]["internal-options"]["path"], "common/internal-options.conf")
+        self.assertTrue(res["changed"])
+        self.assertIn("<ca_store>etc/custom_wpk_ca.pem</ca_store>", ossec_out)
+        with open(ep["lio"], "r", encoding="utf-8") as fh:
+            lio_out = fh.read()
+        self.assertIn("wazuh_modules.unmask_credentials=0", lio_out)
 
-        # Legacy default baseline (auto mode -> active-response-posture + agent-upgrade-wpk + local-internal-options-baseline)
-        _, res_leg, ossec_leg = self._run(ep_leg, select=[], pre_transforms=wpk_leg)
-        # Native baseline
-        _, res_nat, ossec_nat = self._run(
-            ep_nat,
-            select=["active-response", "agent-upgrade", "internal-options"],
-            pre_transforms=wpk_nat,
+        # Idempotent 2nd run
+        _, res2, _ = self._run(ep, select=[], pre_transforms=wpk_pt)
+        self.assertFalse(res2["changed"])
+        self.assertFalse(res2["restart_required"])
+
+        # Exclude works cleanly on default native baseline
+        comp_excl = compiler.compile_catalog_plan(
+            {
+                "catalog_dir": REAL_CATALOG_DIR,
+                "exclude": ["active-response"],
+                "host_context": {"wazuh_agent_base_dir": "/var/ossec"},
+            }
         )
-
-        self.assertTrue(res_leg["changed"])
-        self.assertTrue(res_nat["changed"])
-        self.assertEqual(ossec_nat, ossec_leg)
-        with open(ep_leg["lio"], "r", encoding="utf-8") as fh_l, open(ep_nat["lio"], "r", encoding="utf-8") as fh_n:
-            self.assertEqual(fh_n.read(), fh_l.read())
-
-        # Zero-diff transition: applying native baseline onto already-configured legacy host -> changed=False!
-        _, res_transition, _ = self._run(
-            ep_leg,
-            select=["active-response", "agent-upgrade", "internal-options"],
-            pre_transforms=wpk_leg,
-        )
-        self.assertFalse(res_transition["changed"])
-        self.assertFalse(res_transition["restart_required"])
+        self.assertEqual(comp_excl["plan"]["selected_ids"], ["agent-upgrade", "internal-options"])
 
 
 if __name__ == "__main__":

@@ -48,6 +48,11 @@ PLAIN_ENV = Soc5PlainEnvironment(undefined=StrictUndefined)
 NATIVE_ENV = Soc5NativeEnvironment(undefined=StrictUndefined)
 
 # Native XML & CONF components supported by the thin Controller-side adapter (Steps 1 & 2)
+DEFAULT_NATIVE_BASELINE = (
+    "active-response",
+    "agent-upgrade",
+    "internal-options",
+)
 SUPPORTED_NATIVE_COMPONENTS = frozenset({
     "logging",
     "internal-options",
@@ -950,6 +955,12 @@ def compile_catalog_plan(req: dict) -> dict:
             uid for uid, u in sorted(raw_units.items())
             if bool(u.get("enabled_by_default", False)) and uid not in exclude and matches_applies_to(u, host_ctx)
         ]
+        for nat_uid in DEFAULT_NATIVE_BASELINE:
+            leg_alias = NATIVE_TO_LEGACY_ALIAS.get(nat_uid)
+            if nat_uid in exclude or nat_uid in selected_ids or (leg_alias and leg_alias in selected_ids):
+                continue
+            if resolve_native_source(catalog_dir, nat_uid, host_ctx, group_override) is not None:
+                selected_ids.append(nat_uid)
         for uid in select_extra:
             if uid not in exclude and uid not in selected_ids:
                 selected_ids.append(uid)

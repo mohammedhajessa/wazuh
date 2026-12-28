@@ -69,24 +69,24 @@ Each file under `configurations/*.yml` defines:
 
 Administrators can author all six endpoint-local Wazuh configuration components directly in their native formats without writing custom YAML operation lists, compiled on the Controller by the thin adapter in `roles/soc5_config_engine/files/compile_plan.py` and executed through the exact same guarded `config_engine.py` pipeline:
 
-| Native Component | Native File (`configurations/common/...`) | Legacy YAML Equivalent (Retained) | Removable via `soc5_config_remove`? | Notes |
-| :--- | :--- | :--- | :---: | :--- |
-| `logging` | `common/logging.xml` (`ubuntu24/logging.xml`) | `logging-format.yml` | Yes | `<logging><log_format>plain\|json\|plain,json</log_format></logging>` |
-| `internal-options` | `common/internal-options.conf` | `local-internal-options-baseline.yml` | No (locked) | Enforces `rootcheck.max_pid=32768`, 3× `*.remote_commands=0`, `wazuh_modules.unmask_credentials=0`; shares block `SOC5-LOCAL-INTERNAL-OPTIONS-BASELINE` |
-| `active-response` | `common/active-response.xml` | `active-response-posture.yml` | No (posture) | Default `<active-response><disabled>yes</disabled></active-response>`; optional `<repeated_offenders>`; rejects legacy WPK CA tags |
-| `labels` | `common/labels.xml` | `agent-labels.yml` | Deferred *(ownership)* | Opt-in `<labels><label key="..." [hidden="yes\|no"]>...</label></labels>` (empty `common/labels.xml` is a safe no-op until overridden). Explicit removal is deferred because XML `<label>` entries lack ownership markers. |
-| `agent-local-flags` | `common/agent-local-flags.xml` | `agent-local-flags.yml` | Deferred *(ownership)* | Opt-in local-only `<agent>` flags (`config-profile`, `notify_time`, `auto_restart`, `stats_report`, `config_report`); rejects all protected `<agent>` children (`manager`, `ssl`, `enrollment`, `batch`, etc.). Explicit removal is deferred to prevent deleting vendor-installed `<agent><config-profile>`. |
-| `agent-upgrade` | `common/agent-upgrade.xml` | `agent-upgrade-wpk.yml` | No (posture) | Keeps native WPK upgrades & CA verification enabled; omitting `<ca_store>` preserves existing/migrated custom CA stores (`etc/wpk_root.pem` fallback); strips & rejects banned 4.x `notification_wait_*` tags |
+| Native Component | Native File (`configurations/common/...`) | Default Baseline? | Removable via `soc5_config_remove`? | Notes |
+| :--- | :--- | :---: | :---: | :--- |
+| `active-response` | `common/active-response.xml` | Enabled | No (posture) | Default `<active-response><disabled>yes</disabled></active-response>`; optional `<repeated_offenders>`; rejects legacy WPK CA tags |
+| `agent-upgrade` | `common/agent-upgrade.xml` | Enabled | No (posture) | Keeps native WPK upgrades & CA verification enabled; omitting `<ca_store>` preserves existing/migrated custom CA stores (`etc/wpk_root.pem` fallback); strips & rejects banned 4.x `notification_wait_*` tags |
+| `internal-options` | `common/internal-options.conf` | Enabled | No (locked) | Enforces `rootcheck.max_pid=32768`, 3× `*.remote_commands=0`, `wazuh_modules.unmask_credentials=0`; manages block `SOC5-LOCAL-INTERNAL-OPTIONS-BASELINE` |
+| `logging` | `common/logging.xml` (`ubuntu24/logging.xml`) | Opt-in | Yes | `<logging><log_format>plain\|json\|plain,json</log_format></logging>` |
+| `labels` | `common/labels.xml` | Opt-in | Deferred *(ownership)* | Opt-in `<labels><label key="..." [hidden="yes\|no"]>...</label></labels>` (empty `common/labels.xml` is a safe no-op until overridden). Explicit removal is deferred because XML `<label>` entries lack ownership markers. |
+| `agent-local-flags` | `common/agent-local-flags.xml` | Opt-in | Deferred *(ownership)* | Opt-in local-only `<agent>` flags (`config-profile`, `notify_time`, `auto_restart`, `stats_report`, `config_report`); rejects all protected `<agent>` children (`manager`, `ssl`, `enrollment`, `batch`, etc.). Explicit removal is deferred to prevent deleting vendor-installed `<agent><config-profile>`. |
 
-- **Backward compatibility during migration:** All six legacy YAML files (`configurations/*.yml`) remain intact and supported until live migration equivalence is confirmed on all target OSs. Shared-ID callers passing `soc5_config_overrides['agent-local-flags']` fall back cleanly to `agent-local-flags.yml` unless an explicit host/group/OS native override also exists (which fails closed as a conflict). Passing `soc5_config_overrides` for native-only IDs (`active-response`, `labels`, `agent-upgrade`, `logging`, `internal-options`) fails closed instead of being silently ignored. `exclude` lists are alias-aware across native and legacy IDs. Selecting a native component alongside its legacy alias in the same run fails closed.
+- **Legacy YAML cleanup completed:** After live baseline and reversible opt-in verification across Ubuntu 24.04, Ubuntu 26.04, and Debian 13, the six obsolete `configurations/*.yml` definitions were removed. Default `playbooks/configure.yml` runs the native baseline (`active-response`, `agent-upgrade`, `internal-options`). The generic `soc5.config/v1` YAML loader remains intact in `compile_plan.py` for custom declarative units if ever needed. Passing `soc5_config_overrides` for a native component ID fails closed instead of being silently ignored.
 
-### Deterministic 5-Tier File Precedence (One Authoritative Source per Component)
+### Deterministic File Precedence (One Authoritative Source per Component)
 
 1. `configurations/hosts/<inventory_hostname>/<id>.{xml,conf}` *(host-specific override)*
 2. `configurations/groups/<soc5_config_group_override>/<id>.{xml,conf}` *(explicit single-group override only)*
 3. `configurations/<os_family>/<id>.{xml,conf}` *(`ubuntu24`, `ubuntu26`, or `debian13`)*
 4. `configurations/common/<id>.{xml,conf}` *(shared baseline)*
-5. `configurations/<id>.yml` *(legacy YAML fallback)*
+5. `configurations/<id>.yml` *(optional custom `soc5.config/v1` YAML fallback)*
 
 ### Additive Component Selection (No Silent Group Overwrite)
 
@@ -99,7 +99,7 @@ Across overlapping Ansible inventory dimensions (`servers`/`workstations`, `ubun
 - `soc5_configurations_host` (`host_vars/<host>.yml`)
 - `soc5_configurations_exclude` (explicit exclusions)
 
-Effective additive list = `(base + os + class + env + host) | unique | difference(exclude)`. When all additive lists are empty, `playbooks/configure.yml` preserves the Slice 4 default baseline.
+Effective additive list = `(base + os + class + env + host) | unique | difference(exclude)`. When all additive lists are empty, `playbooks/configure.yml` runs the default native baseline (`active-response`, `agent-upgrade`, `internal-options`).
 
 ### Independent Targeting & Explicit Removal
 
@@ -116,7 +116,6 @@ Effective additive list = `(base + os + class + env + host) | unique | differenc
 
 ### Current Scope & Retained Boundaries
 
-- Legacy YAML units remain retained alongside native XML/CONF files until live migration equivalence is verified on all three target operating systems.
 - Unsupported native files (e.g., Manager-owned `<syscheck>` or unknown XML sections) fail explicitly at compile time.
 - Remaining documented (unimplemented) Wazuh 5.0 local-only configuration gaps (local `<localfile>` commands, `<wodle name="command">`, `<socket>`, local SCA policies, custom Active Response executables) are tracked in `docs/CONFIGURATION-OWNERSHIP.md` Section 6.
 
@@ -126,7 +125,7 @@ Effective additive list = `(base + os + class + env + host) | unique | differenc
 
 - **Slice 4 baseline accepted:** `0368075` merged into `main`.
 - **Step 1 native pilot (`logging.xml`, `internal-options.conf`) accepted:** `f20822a` live-verified across Ubuntu 24.04, Ubuntu 26.04, and Debian 13 (idempotent `changed=0`, zero stale leases) and merged into `main` (`8fa691a`).
-- **Step 2 native XML migration (`active-response.xml`, `labels.xml`, `agent-local-flags.xml`, `agent-upgrade.xml`):** Dev-VM unit (`test_native_config_step2.py`) and real Ansible integration (`test_native_config_step2.yml`) equivalence verified; pending live lab acceptance before merging into `main`.
+- **Step 2 native XML migration (`active-response.xml`, `labels.xml`, `agent-local-flags.xml`, `agent-upgrade.xml`) accepted:** Live baseline verified on Ubuntu 24.04, Ubuntu 26.04, and Debian 13, reversible non-empty `labels.xml` + `agent-local-flags.xml` live test passed (`fb02fdf`), obsolete legacy YAML files removed, and full regression suite verified.
 - **APT protection default:** `wazuh_local_config_apt_protection_state: "unmanaged"` and `wazuh_local_config_apt_only: false` remain unchanged by default in `roles/wazuh_local_config/defaults/main.yml`.
 
 | Area | Verification Scope | Status |
@@ -134,9 +133,9 @@ Effective additive list = `(base + os + class + env + host) | unique | differenc
 | **Isolated staged validation** (4 `-c` daemons + private mount namespace `wazuh-modulesd -t`) | **Live lab** (Ubuntu 24.04, Ubuntu 26.04, Debian 13.8) + unit/integration | **Live verified** |
 | **Baseline deployment, 3-host idempotency, & Core Validation (Layers 1–4)** | **Live lab** (Ubuntu 24.04, Ubuntu 26.04, Debian 13.8 — accepted on `0368075`) + unit/integration | **Live verified & accepted** |
 | **Step 1 native `logging.xml` & `internal-options.conf` pilot** | **Live lab** (Ubuntu 24.04, Ubuntu 26.04, Debian 13 — accepted on `f20822a`, merged `8fa691a`) + unit/integration | **Live verified & merged** |
-| **Step 2 native XML migration (`active-response`, `labels`, `agent-local-flags`, `agent-upgrade`)** | Dev-VM unit (`test_native_config_step2.py`) + real Ansible integration (`test_native_config_step2.yml`) byte-for-byte equivalence | **Automated verified; pending live lab acceptance** |
+| **Step 2 native XML migration (`active-response`, `labels`, `agent-local-flags`, `agent-upgrade`)** | **Live lab** (3-OS baseline + reversible non-empty `labels.xml` / `agent-local-flags.xml` test & verified restore on `fb02fdf`) + unit/integration | **Live verified & accepted** |
 | **APT-only dry-run (`wazuh_local_config_apt_only=true`)** | **Live lab** (3-host dry-run accepted on `0368075`, zero unrelated config changes, zero service restart) + real Ansible integration | **Live dry-run accepted** *(APT protection remains `unmanaged` by default)* |
 | **YAML-only extensibility, overlap/conflict rejection, unmanaged preservation** | Dev-VM unit (`test_config_engine.py`) + real Ansible integration (`test_wazuh_local_config.yml`) | **Automated verified** |
-| **Full-lifecycle transaction lease & `always:` cleanup** (apply → restart → Core Validation → rollback) | Dev-VM unit + real Ansible integration + live lab runs (`0368075`, `f20822a`) | **Verified in automated & live runs** |
-| **Rollback recovery (`rollback_verified_recovered` & `rollback_failed_manual_intervention_required`)** | **Simulated only** (dev-VM unit + real Ansible integration against mock fixtures) | **Simulated verified; live lab fault-injection recovery testing not yet executed** |
+| **Full-lifecycle transaction lease & `always:` cleanup** (apply → restart → Core Validation → rollback) | Dev-VM unit + real Ansible integration + live lab runs (`0368075`, `f20822a`, `fb02fdf`) | **Verified in automated & live runs** |
+| **Rollback recovery (`rollback_verified_recovered` & `rollback_failed_manual_intervention_required`)** | Dev-VM unit + real Ansible integration + live manual `--rollback` restoration verified on Step 2 reversible test | **Automated verified + live `--rollback` restore verified; automatic live fault-injection rollback not yet executed** |
 | **WPK upgrade compatibility with APT upgrade protection** | Live WPK upgrade test with `/etc/apt/preferences.d/99-soc5-wazuh-agent` active | **Outstanding requirement** (`wazuh_local_config_apt_protection_state` remains `unmanaged` by default until proven in lab) |

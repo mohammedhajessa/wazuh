@@ -113,9 +113,9 @@ ansible-playbook playbooks/configure.yml --limit lab-ubuntu24-01 \
 ansible-playbook playbooks/configure.yml --limit lab-ubuntu24-01 \
   -e '{"soc5_config_remove": ["logging"]}'
 
-# Apply a SINGLE legacy YAML unit (retained for backward compatibility during migration)
+# Apply a SINGLE native component (never modifies omitted components)
 ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 \
-  -e '{"soc5_config_select": ["active-response-posture"]}'
+  -e '{"soc5_config_select": ["active-response"]}'
 
 # Apply APT upgrade protection pin ONLY (zero unrelated config changes, zero service restart)
 ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 --tags configure \

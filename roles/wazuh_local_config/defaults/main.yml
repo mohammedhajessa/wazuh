@@ -47,7 +47,7 @@ wazuh_local_config_always_validate_staged: false
 # Specialized operation 1: Legacy WPK CA migration from <active-response> to <agent-upgrade>
 # Values:
 # - auto (default): runs inside the same transaction ONLY when default baseline or
-#   active-response-posture / agent-upgrade-wpk is selected (never mutates ossec.conf when unrelated units run)
+#   active-response / agent-upgrade is selected (never mutates ossec.conf when unrelated units run)
 # - always: always include in transaction (allows standalone WPK migration runs)
 # - never: disabled
 wazuh_local_config_wpk_ca_migration_mode: "auto"
