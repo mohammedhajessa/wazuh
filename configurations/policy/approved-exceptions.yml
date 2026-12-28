@@ -1,0 +1,22 @@
+---
+api_version: soc5.policy_registry/v1
+description: >-
+  Central SOC5 registry of approved, narrowly scoped configuration policy exceptions.
+  Feature, script, and tool manifests may ONLY reference exception IDs registered and
+  marked approved=true in this file (or signed off under configurations/policy/exceptions/).
+  Manifests can NEVER grant themselves additional permissions or weaken permanent
+  security locks or Manager-owned sections.
+
+# Sections that NO policy exception may ever unlock (immutable across all callers)
+immutable_forbidden_sections:
+  - syscheck
+  - sca
+  - rootcheck
+  - anti_tampering
+  - agent-info
+  - client
+  - client_buffer
+
+# Active centrally approved exceptions (empty in Slice 5A; individual feature exceptions
+# require explicit security review and approval in Slice 5B/5C before activation).
+approved_exceptions: {}

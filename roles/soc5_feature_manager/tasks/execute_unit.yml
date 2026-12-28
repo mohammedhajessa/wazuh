@@ -1,0 +1,568 @@
+---
+# Per-unit lifecycle execution with pre-disable central guards, shared primitives,
+# config_engine integration, strictly read-only 4-tier validation, and honest rollback.
+
+- name: FeatureManager | Initialize per-unit transaction tracking
+  ansible.builtin.set_fact:
+    _fm_unit_pkg_tx: {}
+    _fm_unit_art_manifest: ""
+    _fm_unit_svc_tx: {}
+    _fm_unit_cfg_manifest: ""
+    _fm_unit_cfg_restart_needed: false
+    _fm_unit_validation: {}
+
+- name: FeatureManager | Execute unit lifecycle with unified honest rollback
+  block:
+    # ------------------------------------------------------------------
+    # Pre-disable / pre-remove central_active_guards check
+    # ------------------------------------------------------------------
+    - name: FeatureManager | Stage guard/validator helper bundle when needed
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: soc5-fm-helper-
+      become: "{{ soc5_feature_become | bool }}"
+      check_mode: false
+      changed_when: false
+      register: _fm_helper_tmp
+      when: soc5_feature_action in ['disable', 'remove', 'validate']
+
+    - name: FeatureManager | Enforce 0700 permissions on helper temp directory
+      ansible.builtin.file:
+        path: "{{ _fm_helper_tmp.path }}"
+        state: directory
+        mode: "0700"
+      become: "{{ soc5_feature_become | bool }}"
+      check_mode: false
+      changed_when: false
+      when: soc5_feature_action in ['disable', 'remove', 'validate']
+
+    - name: FeatureManager | Copy shared libraries and guard/validator script into private 0700 temp dir
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "{{ _fm_helper_tmp.path }}/{{ item.dest }}"
+        mode: "0700"
+      loop:
+        - { src: "{{ _soc5_fm_repo_root }}/lib/soc5_state_store.py", dest: "soc5_state_store.py" }
+        - { src: "{{ _soc5_fm_repo_root }}/roles/soc5_pkg_manager/files/pkg_manager.py", dest: "pkg_manager.py" }
+        - { src: "{{ _soc5_fm_repo_root }}/roles/soc5_artifact_manager/files/artifact_manager.py", dest: "artifact_manager.py" }
+        - { src: "{{ _soc5_fm_repo_root }}/roles/soc5_service_manager/files/service_manager.py", dest: "service_manager.py" }
+        - { src: "{{ _soc5_fm_role_path }}/files/feature_guards_and_validate.py", dest: "feature_guards_and_validate.py" }
+      loop_control:
+        label: "{{ item.dest }}"
+      become: "{{ soc5_feature_become | bool }}"
+      check_mode: false
+      changed_when: false
+      when: soc5_feature_action in ['disable', 'remove', 'validate']
+
+    - name: FeatureManager | Check central_active_guards before disable/remove
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_facts['python']['executable'] }}"
+          - "{{ _fm_helper_tmp.path }}/feature_guards_and_validate.py"
+          - check-central-guards
+          - --request-b64
+          - >-
+            {{
+              {
+                'owner_ref': _fm_unit.owner_ref,
+                'agent_conf_path': soc5_feature_agent_conf_path,
+                'central_active_guards': _fm_unit.central_active_guards | default([]),
+                'force_remove_with_central_ref': soc5_feature_force_remove_with_central_ref | bool
+              } | to_json | b64encode
+            }}
+      become: "{{ soc5_feature_become | bool }}"
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _fm_guard_raw
+      when: soc5_feature_action in ['disable', 'remove']
+
+    - name: FeatureManager | Fail closed if active Wazuh Manager central policy relies on this unit
+      ansible.builtin.fail:
+        msg: >-
+          {{ (_fm_guard_raw.stdout | from_json).error | default(_fm_guard_raw.stderr | default('Central active guard blocked disable/remove.')) }}
+      when:
+        - soc5_feature_action in ['disable', 'remove']
+        - (_fm_guard_raw.rc != 0) or (not ((_fm_guard_raw.stdout | default('{}') | from_json).ok | default(false) | bool))
+
+    # ------------------------------------------------------------------
+    # Action: validate (Strictly Read-Only 4-Tier Validation)
+    # ------------------------------------------------------------------
+    - name: FeatureManager | Run strictly read-only 4-tier feature validation
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_facts['python']['executable'] }}"
+          - "{{ _fm_helper_tmp.path }}/feature_guards_and_validate.py"
+          - validate
+          - --request-b64
+          - >-
+            {{
+              {
+                'unit': _fm_unit,
+                'state_file': soc5_feature_state_file,
+                'allowed_roots': soc5_feature_allowed_roots,
+                'agent_conf_path': soc5_feature_agent_conf_path,
+                'ossec_log_path': soc5_feature_ossec_log_path,
+                'rotated_log_glob': soc5_feature_rotated_log_glob,
+                'mock_pkg_db_file': soc5_feature_mock_pkg_db_file,
+                'mock_systemd_state_file': soc5_feature_mock_systemd_file,
+                'host_context': {
+                  'os_distribution': ansible_facts['distribution'],
+                  'os_version': ansible_facts['distribution_version'],
+                  'os_major_version': ansible_facts['distribution_major_version'],
+                  'arch': ansible_facts['architecture']
+                }
+              } | to_json | b64encode
+            }}
+      become: "{{ soc5_feature_become | bool }}"
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _fm_val_raw
+      when: soc5_feature_action == 'validate'
+
+    - name: FeatureManager | Record 4-tier validation result
+      ansible.builtin.set_fact:
+        _fm_unit_validation: "{{ _fm_val_raw.stdout | from_json }}"
+      when:
+        - soc5_feature_action == 'validate'
+        - (_fm_val_raw.stdout | default('') | trim) | length > 0
+
+    - name: FeatureManager | Fail if 4-tier validation reported failed checks
+      ansible.builtin.fail:
+        msg: >-
+          SOC5 4-tier validation FAILED for {{ _fm_unit.owner_ref }}:
+          {{ _fm_unit_validation | default(_fm_val_raw.stderr | default('unknown error')) }}
+      when:
+        - soc5_feature_action == 'validate'
+        - soc5_feature_fail_on_validation_failure | bool
+        - (_fm_val_raw.rc != 0) or ((_fm_unit_validation.overall_status | default('failed')) == 'failed')
+
+    # ------------------------------------------------------------------
+    # Action: package_update (Explicit Opt-In Offline Nexus APT Upgrade)
+    # ------------------------------------------------------------------
+    - name: FeatureManager | Run explicit package_update via soc5_pkg_manager
+      ansible.builtin.include_role:
+        name: soc5_pkg_manager
+      vars:
+        soc5_pkg_manager_action: "package_update"
+        soc5_pkg_manager_owner_ref: "{{ _fm_unit.owner_ref }}"
+        soc5_pkg_manager_packages: "{{ _fm_unit.packages }}"
+        soc5_pkg_manager_cache_refresh: "{{ soc5_feature_pkg_cache_refresh }}"
+        soc5_pkg_manager_state_file: "{{ soc5_feature_state_file }}"
+        soc5_pkg_manager_mock_db_file: "{{ soc5_feature_mock_pkg_db_file }}"
+        soc5_pkg_manager_become: "{{ soc5_feature_become }}"
+      when:
+        - soc5_feature_action == 'package_update'
+        - (_fm_unit.packages | default({}) | length) > 0
+
+    - name: FeatureManager | Capture package_update transaction record
+      ansible.builtin.set_fact:
+        _fm_unit_pkg_tx: "{{ soc5_pkg_manager_result.transaction_record | default({}) }}"
+      when:
+        - soc5_feature_action == 'package_update'
+        - soc5_pkg_manager_result is defined
+
+    # ------------------------------------------------------------------
+    # Actions: install / configure / enable / update / repair
+    # ------------------------------------------------------------------
+    - name: FeatureManager | Install OS packages via soc5_pkg_manager (state=present only)
+      ansible.builtin.include_role:
+        name: soc5_pkg_manager
+      vars:
+        soc5_pkg_manager_action: "install"
+        soc5_pkg_manager_owner_ref: "{{ _fm_unit.owner_ref }}"
+        soc5_pkg_manager_packages: "{{ _fm_unit.packages }}"
+        soc5_pkg_manager_cache_refresh: "{{ soc5_feature_pkg_cache_refresh }}"
+        soc5_pkg_manager_state_file: "{{ soc5_feature_state_file }}"
+        soc5_pkg_manager_mock_db_file: "{{ soc5_feature_mock_pkg_db_file }}"
+        soc5_pkg_manager_become: "{{ soc5_feature_become }}"
+      when:
+        - soc5_feature_action in ['install', 'repair']
+        - (_fm_unit.packages | default({}) | length) > 0
+
+    - name: FeatureManager | Capture package install transaction record
+      ansible.builtin.set_fact:
+        _fm_unit_pkg_tx: "{{ soc5_pkg_manager_result.transaction_record | default({}) }}"
+      when:
+        - soc5_feature_action in ['install', 'repair']
+        - soc5_pkg_manager_result is defined
+
+    - name: FeatureManager | Deploy/update/repair verified artifacts via soc5_artifact_manager
+      ansible.builtin.include_role:
+        name: soc5_artifact_manager
+      vars:
+        soc5_artifact_manager_action: >-
+          {{
+            'repair' if soc5_feature_action == 'repair'
+            else ('update' if soc5_feature_action == 'update' else 'deploy')
+          }}
+        soc5_artifact_manager_owner_ref: "{{ _fm_unit.owner_ref }}"
+        soc5_artifact_manager_artifacts: "{{ _fm_unit.artifacts }}"
+        soc5_artifact_manager_allowed_roots: "{{ soc5_feature_allowed_roots }}"
+        soc5_artifact_manager_backup_root: "{{ soc5_feature_backup_root }}/artifacts"
+        soc5_artifact_manager_state_file: "{{ soc5_feature_state_file }}"
+        soc5_artifact_manager_become: "{{ soc5_feature_become }}"
+      when:
+        - soc5_feature_action in ['install', 'configure', 'update', 'repair']
+        - (_fm_unit.artifacts | default([]) | length) > 0
+
+    - name: FeatureManager | Capture artifact backup manifest
+      ansible.builtin.set_fact:
+        _fm_unit_art_manifest: "{{ soc5_artifact_manager_result.backup_manifest | default('') }}"
+      when:
+        - soc5_feature_action in ['install', 'configure', 'update', 'repair']
+        - soc5_artifact_manager_result is defined
+
+    - name: FeatureManager | Apply declarative configuration units via soc5_config_engine (central exceptions only)
+      ansible.builtin.include_role:
+        name: soc5_config_engine
+      vars:
+        soc5_config_engine_catalog_dir: "{{ _fm_unit.config.catalog_dir }}"
+        soc5_config_engine_policy_file: "{{ _soc5_fm_policy_file }}"
+        soc5_config_engine_policy_exception_registry_file: "{{ _soc5_fm_registry_file }}"
+        soc5_config_engine_approved_policy_exception_ids: "{{ _fm_unit.config.approved_policy_exception_ids | default([]) }}"
+        soc5_config_engine_caller_ref: "{{ _fm_unit.config.caller_ref }}"
+        soc5_config_engine_selection_mode: "explicit"
+        soc5_config_engine_select: "{{ _fm_unit.config.select | default([]) }}"
+        soc5_config_engine_overrides: "{{ _fm_unit.config.overrides | default({}) }}"
+        soc5_config_engine_allowed_roots: "{{ soc5_feature_allowed_roots }}"
+        soc5_config_engine_backup_root: "{{ soc5_feature_backup_root }}/config"
+        soc5_config_engine_lock_file: "{{ soc5_feature_lock_file }}"
+        soc5_config_engine_transaction_id: "{{ _soc5_fm_tx_id }}"
+        soc5_config_engine_staged_validator: "{{ soc5_feature_staged_validator }}"
+        soc5_config_engine_become: "{{ soc5_feature_become }}"
+        soc5_config_engine_host_context:
+          wazuh_agent_base_dir: "{{ soc5_feature_agent_base_dir }}"
+      when:
+        - soc5_feature_action in ['configure', 'enable', 'update', 'repair']
+        - (_fm_unit.config | default({}) | length) > 0
+        - (_fm_unit.config.select | default([]) | length) > 0
+
+    - name: FeatureManager | Capture config_engine backup manifest and restart requirement
+      ansible.builtin.set_fact:
+        _fm_unit_cfg_manifest: "{{ soc5_config_engine_result.backup_manifest | default('') }}"
+        _fm_unit_cfg_restart_needed: >-
+          {{
+            (soc5_config_engine_result.changed | default(false) | bool)
+            and (soc5_config_engine_result.restart_required | default(false) | bool)
+          }}
+      when:
+        - soc5_feature_action in ['configure', 'enable', 'update', 'repair']
+        - (_fm_unit.config | default({}) | length) > 0
+        - soc5_config_engine_result is defined
+
+    - name: FeatureManager | Enable/start managed services and cgroup-bounded timers via soc5_service_manager
+      ansible.builtin.include_role:
+        name: soc5_service_manager
+      vars:
+        soc5_service_manager_action: "enable"
+        soc5_service_manager_owner_ref: "{{ _fm_unit.owner_ref }}"
+        soc5_service_manager_units: "{{ _fm_unit.services }}"
+        soc5_service_manager_daemon_reload: "{{ _fm_unit.daemon_reload_needed | default(false) | bool }}"
+        soc5_service_manager_state_file: "{{ soc5_feature_state_file }}"
+        soc5_service_manager_mock_systemd_file: "{{ soc5_feature_mock_systemd_file }}"
+        soc5_service_manager_become: "{{ soc5_feature_become }}"
+      when:
+        - soc5_feature_action in ['enable', 'repair']
+        - (_fm_unit.services | default([]) | length) > 0
+
+    - name: FeatureManager | Capture service enable transaction record
+      ansible.builtin.set_fact:
+        _fm_unit_svc_tx: "{{ soc5_service_manager_result.transaction_record | default({}) }}"
+      when:
+        - soc5_feature_action in ['enable', 'repair']
+        - soc5_service_manager_result is defined
+
+    # ------------------------------------------------------------------
+    # Actions: disable / remove (Reverse order: services -> config -> artifacts -> packages)
+    # ------------------------------------------------------------------
+    - name: FeatureManager | Disable/stop managed services and timers (provenance + refcount gated)
+      ansible.builtin.include_role:
+        name: soc5_service_manager
+      vars:
+        soc5_service_manager_action: "{{ 'remove' if soc5_feature_action == 'remove' else 'disable' }}"
+        soc5_service_manager_owner_ref: "{{ _fm_unit.owner_ref }}"
+        soc5_service_manager_units: "{{ _fm_unit.services }}"
+        soc5_service_manager_daemon_reload: "{{ _fm_unit.daemon_reload_needed | default(false) | bool }}"
+        soc5_service_manager_state_file: "{{ soc5_feature_state_file }}"
+        soc5_service_manager_mock_systemd_file: "{{ soc5_feature_mock_systemd_file }}"
+        soc5_service_manager_become: "{{ soc5_feature_become }}"
+      when:
+        - soc5_feature_action in ['disable', 'remove']
+        - (_fm_unit.services | default([]) | length) > 0
+
+    - name: FeatureManager | Remove declarative config entries when manifest defines remove_select
+      ansible.builtin.include_role:
+        name: soc5_config_engine
+      vars:
+        soc5_config_engine_catalog_dir: "{{ _fm_unit.config.catalog_dir }}"
+        soc5_config_engine_policy_file: "{{ _soc5_fm_policy_file }}"
+        soc5_config_engine_policy_exception_registry_file: "{{ _soc5_fm_registry_file }}"
+        soc5_config_engine_approved_policy_exception_ids: "{{ _fm_unit.config.approved_policy_exception_ids | default([]) }}"
+        soc5_config_engine_caller_ref: "{{ _fm_unit.config.caller_ref }}"
+        soc5_config_engine_selection_mode: "explicit"
+        soc5_config_engine_select: "{{ _fm_unit.config.remove_select | default([]) }}"
+        soc5_config_engine_overrides: "{{ _fm_unit.config.overrides | default({}) }}"
+        soc5_config_engine_allowed_roots: "{{ soc5_feature_allowed_roots }}"
+        soc5_config_engine_backup_root: "{{ soc5_feature_backup_root }}/config"
+        soc5_config_engine_lock_file: "{{ soc5_feature_lock_file }}"
+        soc5_config_engine_transaction_id: "{{ _soc5_fm_tx_id }}"
+        soc5_config_engine_staged_validator: "{{ soc5_feature_staged_validator }}"
+        soc5_config_engine_become: "{{ soc5_feature_become }}"
+        soc5_config_engine_host_context:
+          wazuh_agent_base_dir: "{{ soc5_feature_agent_base_dir }}"
+      when:
+        - soc5_feature_action in ['disable', 'remove']
+        - (_fm_unit.config | default({}) | length) > 0
+        - (_fm_unit.config.remove_select | default([]) | length) > 0
+
+    - name: FeatureManager | Capture config removal restart requirement
+      ansible.builtin.set_fact:
+        _fm_unit_cfg_manifest: "{{ soc5_config_engine_result.backup_manifest | default('') }}"
+        _fm_unit_cfg_restart_needed: >-
+          {{
+            (soc5_config_engine_result.changed | default(false) | bool)
+            and (soc5_config_engine_result.restart_required | default(false) | bool)
+          }}
+      when:
+        - soc5_feature_action in ['disable', 'remove']
+        - (_fm_unit.config | default({}) | length) > 0
+        - (_fm_unit.config.remove_select | default([]) | length) > 0
+        - soc5_config_engine_result is defined
+
+    - name: FeatureManager | Remove soc5_created artifacts (provenance + refcount gated)
+      ansible.builtin.include_role:
+        name: soc5_artifact_manager
+      vars:
+        soc5_artifact_manager_action: "remove"
+        soc5_artifact_manager_owner_ref: "{{ _fm_unit.owner_ref }}"
+        soc5_artifact_manager_artifacts: "{{ _fm_unit.artifacts }}"
+        soc5_artifact_manager_allowed_roots: "{{ soc5_feature_allowed_roots }}"
+        soc5_artifact_manager_state_file: "{{ soc5_feature_state_file }}"
+        soc5_artifact_manager_become: "{{ soc5_feature_become }}"
+      when:
+        - soc5_feature_action == 'remove'
+        - (_fm_unit.artifacts | default([]) | length) > 0
+
+    - name: FeatureManager | Remove soc5_created packages (provenance + refcount gated; never touches pre_existing)
+      ansible.builtin.include_role:
+        name: soc5_pkg_manager
+      vars:
+        soc5_pkg_manager_action: "remove"
+        soc5_pkg_manager_owner_ref: "{{ _fm_unit.owner_ref }}"
+        soc5_pkg_manager_packages: "{{ _fm_unit.packages }}"
+        soc5_pkg_manager_state_file: "{{ soc5_feature_state_file }}"
+        soc5_pkg_manager_mock_db_file: "{{ soc5_feature_mock_pkg_db_file }}"
+        soc5_pkg_manager_become: "{{ soc5_feature_become }}"
+      when:
+        - soc5_feature_action == 'remove'
+        - (_fm_unit.packages | default({}) | length) > 0
+
+    # ------------------------------------------------------------------
+    # Conditional Wazuh Agent Restart (ONLY when config changed & requires restart)
+    # ------------------------------------------------------------------
+    - name: FeatureManager | Restart wazuh-agent via systemd when local Wazuh config changed
+      ansible.builtin.systemd:
+        name: "{{ soc5_feature_wazuh_service_name }}"
+        state: restarted
+      become: "{{ soc5_feature_become | bool }}"
+      when:
+        - not ansible_check_mode
+        - soc5_feature_manage_wazuh_service | bool
+        - _fm_unit_cfg_restart_needed | bool
+        - (soc5_feature_wazuh_restart_command | default('') | trim) | length == 0
+
+    - name: FeatureManager | Restart wazuh-agent via custom restart command (test hook)
+      ansible.builtin.shell: "{{ soc5_feature_wazuh_restart_command }}"
+      become: "{{ soc5_feature_become | bool }}"
+      when:
+        - not ansible_check_mode
+        - soc5_feature_manage_wazuh_service | bool
+        - _fm_unit_cfg_restart_needed | bool
+        - (soc5_feature_wazuh_restart_command | default('') | trim) | length > 0
+
+    # ------------------------------------------------------------------
+    # Update unit lifecycle status in shared state.json
+    # ------------------------------------------------------------------
+    - name: FeatureManager | Record updated unit lifecycle status in shared state.json
+      ansible.builtin.script:
+        cmd: >-
+          {{ _soc5_fm_repo_root }}/lib/soc5_state_store.py
+          --state-file {{ soc5_feature_state_file | quote }}
+          set-unit
+          --owner-ref {{ _fm_unit.owner_ref | quote }}
+          --status {{ (
+            'installed' if soc5_feature_action == 'install'
+            else ('configured' if soc5_feature_action == 'configure'
+            else ('enabled' if soc5_feature_action in ['enable', 'repair']
+            else ('disabled' if soc5_feature_action == 'disable' else 'updated')))
+          ) | quote }}
+          --version {{ _fm_unit.version | quote }}
+        executable: "{{ ansible_facts['python']['executable'] }}"
+      become: "{{ soc5_feature_become | bool }}"
+      changed_when: false
+      when:
+        - not ansible_check_mode
+        - soc5_feature_action in ['install', 'configure', 'enable', 'update', 'repair', 'disable', 'package_update']
+
+    - name: FeatureManager | Remove unit lifecycle record from shared state.json on remove
+      ansible.builtin.script:
+        cmd: >-
+          {{ _soc5_fm_repo_root }}/lib/soc5_state_store.py
+          --state-file {{ soc5_feature_state_file | quote }}
+          remove-unit
+          --owner-ref {{ _fm_unit.owner_ref | quote }}
+        executable: "{{ ansible_facts['python']['executable'] }}"
+      become: "{{ soc5_feature_become | bool }}"
+      changed_when: false
+      when:
+        - not ansible_check_mode
+        - soc5_feature_action == 'remove'
+
+    - name: FeatureManager | Append per-unit execution result
+      ansible.builtin.set_fact:
+        soc5_feature_manager_results: >-
+          {{
+            soc5_feature_manager_results + [{
+              'owner_ref': _fm_unit.owner_ref,
+              'action': soc5_feature_action,
+              'status': 'ok',
+              'validation': _fm_unit_validation | default({})
+            }]
+          }}
+
+  rescue:
+    - name: FeatureManager | Capture unit failure message before rollback
+      ansible.builtin.set_fact:
+        _fm_failure_msg: "{{ ansible_failed_result.msg | default(ansible_failed_result.stderr | default('Feature lifecycle failure')) }}"
+        _fm_rb_pkg_status: "rollback_verified_recovered"
+        _fm_rb_retained_pkgs: []
+
+    - name: FeatureManager | Rollback config_engine changes when backup manifest exists
+      ansible.builtin.include_role:
+        name: soc5_config_engine
+        tasks_from: rollback.yml
+      vars:
+        soc5_config_engine_rollback_manifest: "{{ _fm_unit_cfg_manifest }}"
+        soc5_config_engine_lock_file: "{{ soc5_feature_lock_file }}"
+        soc5_config_engine_transaction_id: "{{ _soc5_fm_tx_id }}"
+        soc5_config_engine_become: "{{ soc5_feature_become }}"
+      ignore_errors: true
+      register: _fm_rb_cfg
+      when:
+        - soc5_feature_rollback_on_failure | bool
+        - not ansible_check_mode
+        - (_fm_unit_cfg_manifest | default('') | length) > 0
+
+    - name: FeatureManager | Restart wazuh-agent strictly after config rollback if config required restart
+      ansible.builtin.systemd:
+        name: "{{ soc5_feature_wazuh_service_name }}"
+        state: restarted
+      become: "{{ soc5_feature_become | bool }}"
+      ignore_errors: true
+      register: _fm_rb_wazuh_restart
+      when:
+        - soc5_feature_rollback_on_failure | bool
+        - not ansible_check_mode
+        - soc5_feature_manage_wazuh_service | bool
+        - _fm_unit_cfg_restart_needed | bool
+        - (_fm_unit_cfg_manifest | default('') | length) > 0
+        - (soc5_feature_wazuh_restart_command | default('') | trim) | length == 0
+
+    - name: FeatureManager | Rollback service state changes when captured
+      ansible.builtin.include_role:
+        name: soc5_service_manager
+      vars:
+        soc5_service_manager_action: "rollback"
+        soc5_service_manager_owner_ref: "{{ _fm_unit.owner_ref }}"
+        soc5_service_manager_transaction_record: "{{ _fm_unit_svc_tx }}"
+        soc5_service_manager_state_file: "{{ soc5_feature_state_file }}"
+        soc5_service_manager_mock_systemd_file: "{{ soc5_feature_mock_systemd_file }}"
+        soc5_service_manager_become: "{{ soc5_feature_become }}"
+      ignore_errors: true
+      register: _fm_rb_svc
+      when:
+        - soc5_feature_rollback_on_failure | bool
+        - not ansible_check_mode
+        - (_fm_unit_svc_tx.unit_snapshots | default([]) | length) > 0
+
+    - name: FeatureManager | Rollback artifact changes when backup manifest exists
+      ansible.builtin.include_role:
+        name: soc5_artifact_manager
+      vars:
+        soc5_artifact_manager_action: "rollback"
+        soc5_artifact_manager_owner_ref: "{{ _fm_unit.owner_ref }}"
+        soc5_artifact_manager_backup_manifest: "{{ _fm_unit_art_manifest }}"
+        soc5_artifact_manager_state_file: "{{ soc5_feature_state_file }}"
+        soc5_artifact_manager_become: "{{ soc5_feature_become }}"
+      ignore_errors: true
+      register: _fm_rb_art
+      when:
+        - soc5_feature_rollback_on_failure | bool
+        - not ansible_check_mode
+        - (_fm_unit_art_manifest | default('') | length) > 0
+
+    - name: FeatureManager | Best-effort package rollback with honest partial-retention reporting
+      ansible.builtin.include_role:
+        name: soc5_pkg_manager
+      vars:
+        soc5_pkg_manager_action: "rollback"
+        soc5_pkg_manager_owner_ref: "{{ _fm_unit.owner_ref }}"
+        soc5_pkg_manager_transaction_record: "{{ _fm_unit_pkg_tx }}"
+        soc5_pkg_manager_state_file: "{{ soc5_feature_state_file }}"
+        soc5_pkg_manager_mock_db_file: "{{ soc5_feature_mock_pkg_db_file }}"
+        soc5_pkg_manager_become: "{{ soc5_feature_become }}"
+      ignore_errors: true
+      register: _fm_rb_pkg
+      when:
+        - soc5_feature_rollback_on_failure | bool
+        - not ansible_check_mode
+        - ((_fm_unit_pkg_tx.newly_installed | default([]) | length) > 0) or ((_fm_unit_pkg_tx.upgraded | default([]) | length) > 0)
+
+    - name: FeatureManager | Capture package rollback status when executed
+      ansible.builtin.set_fact:
+        _fm_rb_pkg_status: "{{ soc5_pkg_manager_result.rollback_status | default('rollback_verified_recovered') }}"
+        _fm_rb_retained_pkgs: "{{ soc5_pkg_manager_result.retained_packages | default([]) }}"
+      when:
+        - _fm_rb_pkg is defined
+        - not (_fm_rb_pkg.skipped | default(false) | bool)
+        - soc5_pkg_manager_result is defined
+
+    - name: FeatureManager | Classify honest rollback status
+      ansible.builtin.set_fact:
+        soc5_feature_manager_rollback_status: >-
+          {{
+            'rollback_failed_manual_intervention_required'
+            if (
+              (_fm_rb_cfg is defined and (_fm_rb_cfg.failed | default(false) | bool))
+              or (_fm_rb_wazuh_restart is defined and (_fm_rb_wazuh_restart.failed | default(false) | bool))
+              or (_fm_rb_svc is defined and (_fm_rb_svc.failed | default(false) | bool))
+              or (_fm_rb_art is defined and (_fm_rb_art.failed | default(false) | bool))
+              or (_fm_rb_pkg is defined and (_fm_rb_pkg.failed | default(false) | bool))
+            )
+            else (
+              'rollback_partial_packages_retained'
+              if (_fm_rb_pkg_status == 'rollback_partial_packages_retained')
+              else 'rollback_verified_recovered'
+            )
+          }}
+
+    - name: FeatureManager | Fail unit with explicit honest rollback status
+      ansible.builtin.fail:
+        msg: >-
+          SOC5 feature lifecycle FAILED for {{ _fm_unit.owner_ref }} (action={{ soc5_feature_action }}):
+          {{ _fm_failure_msg }} | rollback_status={{ soc5_feature_manager_rollback_status }}
+          | retained_packages={{ _fm_rb_retained_pkgs }}
+
+  always:
+    - name: FeatureManager | Clean up private helper temp directory
+      ansible.builtin.file:
+        path: "{{ _fm_helper_tmp.path }}"
+        state: absent
+      become: "{{ soc5_feature_become | bool }}"
+      check_mode: false
+      changed_when: false
+      when:
+        - _fm_helper_tmp is defined
+        - _fm_helper_tmp.path is defined
