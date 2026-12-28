@@ -14,8 +14,10 @@ soc5_config_engine_policy_file: ""
 # selection_mode: auto (default) | default | explicit | none (selects zero generic units)
 soc5_config_engine_selection_mode: "auto"
 soc5_config_engine_select: []
+soc5_config_engine_remove: []
 soc5_config_engine_select_extra: []
 soc5_config_engine_exclude: []
+soc5_config_engine_group_override: ""
 
 # Per-unit parameter overrides keyed by unit ID (merged from inventory group_vars/host_vars or -e)
 soc5_config_engine_overrides: {}

@@ -1,0 +1,4 @@
+<!-- SOC5 Native Wazuh 5.0.0 Logging Configuration (Common Default) -->
+<logging>
+    <log_format>plain</log_format>
+</logging>

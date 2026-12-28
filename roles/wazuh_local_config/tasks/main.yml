@@ -217,9 +217,63 @@
     - wazuh_local_config_verify_staged_validator | bool
     - not (wazuh_local_config_apt_only | bool)
 
-- name: LocalConfig | Determine specialized operations and selection mode for this unified transaction
+- name: LocalConfig | Resolve additive component selection across inventory dimensions (no silent group overwrite)
   ansible.builtin.set_fact:
-    _wazuh_lc_selection_mode: "{{ 'none' if (wazuh_local_config_apt_only | bool) else 'auto' }}"
+    _wazuh_lc_additive_raw: >-
+      {{
+        (
+          (soc5_configurations_base | default([]))
+          + (soc5_configurations_os | default([]))
+          + (soc5_configurations_class | default([]))
+          + (soc5_configurations_env | default([]))
+          + (soc5_configurations_host | default([]))
+        ) | unique
+      }}
+    _wazuh_lc_effective_exclude: >-
+      {{
+        (
+          (soc5_config_exclude | default([]))
+          + (soc5_configurations_exclude | default([]))
+        ) | unique
+      }}
+
+- name: LocalConfig | Compute effective selection mode, explicit/additive lists, and specialized operations
+  ansible.builtin.set_fact:
+    _wazuh_lc_has_explicit_cli: >-
+      {{
+        ((soc5_config_select | default([])) | length > 0)
+        or ((soc5_config_remove | default([])) | length > 0)
+      }}
+    _wazuh_lc_has_additive: "{{ (_wazuh_lc_additive_raw | length) > 0 }}"
+
+- name: LocalConfig | Finalize selection inputs and specialized operations for this unified transaction
+  ansible.builtin.set_fact:
+    _wazuh_lc_selection_mode: >-
+      {{
+        'none' if (wazuh_local_config_apt_only | bool)
+        else ('explicit' if ((_wazuh_lc_has_explicit_cli | bool) or (_wazuh_lc_has_additive | bool)) else 'auto')
+      }}
+    _wazuh_lc_effective_select: >-
+      {{
+        [] if (wazuh_local_config_apt_only | bool)
+        else (
+          (soc5_config_select | default([])) if (_wazuh_lc_has_explicit_cli | bool)
+          else (
+            ((_wazuh_lc_additive_raw + (soc5_config_select_extra | default([]))) | unique | difference(_wazuh_lc_effective_exclude))
+            if (_wazuh_lc_has_additive | bool)
+            else []
+          )
+        )
+      }}
+    _wazuh_lc_effective_remove: "{{ [] if (wazuh_local_config_apt_only | bool) else (soc5_config_remove | default([])) }}"
+    _wazuh_lc_effective_extra: >-
+      {{
+        [] if ((wazuh_local_config_apt_only | bool) or (_wazuh_lc_has_explicit_cli | bool) or (_wazuh_lc_has_additive | bool))
+        else (soc5_config_select_extra | default([]))
+      }}
+
+- name: LocalConfig | Determine specialized operations and transaction ID for this unified transaction
+  ansible.builtin.set_fact:
     _wazuh_lc_include_wpk_migration: >-
       {{
         (not (wazuh_local_config_apt_only | bool))
@@ -228,9 +282,11 @@
           or (
             (wazuh_local_config_wpk_ca_migration_mode == 'auto')
             and (
-              ((soc5_config_select | default([])) | length == 0)
-              or ('agent-upgrade-wpk' in (soc5_config_select | default([])))
-              or ('active-response-posture' in (soc5_config_select | default([])))
+              (_wazuh_lc_selection_mode == 'auto')
+              or ('agent-upgrade-wpk' in _wazuh_lc_effective_select)
+              or ('active-response-posture' in _wazuh_lc_effective_select)
+              or ('agent-upgrade' in _wazuh_lc_effective_select)
+              or ('active-response' in _wazuh_lc_effective_select)
             )
           )
         )
@@ -317,9 +373,11 @@
         soc5_config_engine_catalog_dir: "{{ _wazuh_lc_effective_catalog_dir }}"
         soc5_config_engine_policy_file: "{{ _wazuh_lc_effective_policy_file }}"
         soc5_config_engine_selection_mode: "{{ _wazuh_lc_selection_mode }}"
-        soc5_config_engine_select: "{{ [] if (wazuh_local_config_apt_only | bool) else soc5_config_select }}"
-        soc5_config_engine_select_extra: "{{ [] if (wazuh_local_config_apt_only | bool) else soc5_config_select_extra }}"
-        soc5_config_engine_exclude: "{{ soc5_config_exclude }}"
+        soc5_config_engine_select: "{{ _wazuh_lc_effective_select }}"
+        soc5_config_engine_remove: "{{ _wazuh_lc_effective_remove }}"
+        soc5_config_engine_select_extra: "{{ _wazuh_lc_effective_extra }}"
+        soc5_config_engine_exclude: "{{ _wazuh_lc_effective_exclude }}"
+        soc5_config_engine_group_override: "{{ soc5_config_group_override | default('') }}"
         soc5_config_engine_overrides: "{{ soc5_config_overrides }}"
         soc5_config_engine_dependency_mode: "{{ soc5_config_dependency_mode }}"
         soc5_config_engine_enforce_security_locks: "{{ wazuh_local_config_enforce_security_locks | bool }}"
@@ -528,6 +586,7 @@
       identity_state: "{{ wazuh_local_config_identity_state }}"
       staged_validator_verified: "{{ (wazuh_local_config_staged_probe.ok | default(false) | bool) if ((wazuh_local_config_verify_staged_validator | bool) and (not (wazuh_local_config_apt_only | bool))) else false }}"
       selected_units: "{{ soc5_config_engine_result.selected_units | default([]) }}"
+      resolved_sources: "{{ soc5_config_engine_resolved_sources | default({}) }}"
       changed_units: "{{ soc5_config_engine_result.changed_units | default([]) }}"
       applied_pre_transforms: "{{ soc5_config_engine_result.applied_pre_transforms | default([]) }}"
       config_changed: "{{ soc5_config_engine_result.changed | default(false) | bool }}"

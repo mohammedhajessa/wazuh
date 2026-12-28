@@ -1,0 +1,4 @@
+<!-- SOC5 Native Wazuh 5.0.0 Logging Configuration (Ubuntu 24.04 Override) -->
+<logging>
+    <log_format>plain,json</log_format>
+</logging>

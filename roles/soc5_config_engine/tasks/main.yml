@@ -107,8 +107,10 @@
           policy_file: "{{ soc5_config_engine_policy_file }}"
           selection_mode: "{{ soc5_config_engine_selection_mode | default('auto') }}"
           select: "{{ soc5_config_engine_select }}"
+          remove: "{{ soc5_config_engine_remove | default([]) }}"
           select_extra: "{{ soc5_config_engine_select_extra }}"
           exclude: "{{ soc5_config_engine_exclude }}"
+          group_override: "{{ soc5_config_engine_group_override | default('') }}"
           overrides: "{{ soc5_config_engine_overrides }}"
           dependency_mode: "{{ soc5_config_engine_dependency_mode }}"
           allowed_roots: "{{ soc5_config_engine_allowed_roots }}"
@@ -148,6 +150,7 @@
     - name: ConfigEngine | Parse compiled transaction plan
       ansible.builtin.set_fact:
         _soc5_engine_compile_out: "{{ _soc5_engine_compile_raw.stdout | from_json }}"
+        soc5_config_engine_resolved_sources: "{{ (_soc5_engine_compile_raw.stdout | from_json).resolved_sources | default({}) }}"
       when: (_soc5_engine_compile_raw.stdout | default('') | trim) | length > 0
 
     - name: ConfigEngine | Fail cleanly if catalog compilation or selection failed

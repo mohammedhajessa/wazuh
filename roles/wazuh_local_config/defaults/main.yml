@@ -15,14 +15,28 @@ wazuh_local_config_catalog_dir: ""
 wazuh_local_config_policy_file: ""
 
 # Selection & inventory override interface (forwarded cleanly to soc5_config_engine)
-# - soc5_config_select: explicit list of unit IDs (empty = all enabled_by_default units)
+# - soc5_config_select: explicit list of unit IDs (highest priority; overrides additive layers & defaults)
+# - soc5_config_remove: explicit removal list for permitted opt-in components (e.g. ["logging"])
 # - soc5_config_select_extra: additional opt-in unit IDs to enable
 # - soc5_config_exclude: unit IDs to exclude
-# - soc5_config_overrides: per-unit parameter overrides keyed by unit ID
+# - soc5_config_group_override: optional explicit group directory under configurations/groups/<name>/
+# - soc5_config_overrides: per-unit parameter overrides keyed by unit ID (legacy YAML units)
 soc5_config_select: []
+soc5_config_remove: []
 soc5_config_select_extra: []
 soc5_config_exclude: []
+soc5_config_group_override: ""
 soc5_config_overrides: {}
+
+# Additive component selection across orthogonal inventory dimensions (prevents silent
+# list replacement across overlapping Ansible groups; empty by default = Slice 4 baseline):
+soc5_configurations_base: []
+soc5_configurations_os: []
+soc5_configurations_class: []
+soc5_configurations_env: []
+soc5_configurations_host: []
+soc5_configurations_exclude: []
+
 soc5_config_dependency_mode: "strict"
 wazuh_local_config_enforce_security_locks: true
 
