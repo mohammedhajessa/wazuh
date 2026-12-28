@@ -74,11 +74,11 @@ Administrators can author all six endpoint-local Wazuh configuration components 
 | `logging` | `common/logging.xml` (`ubuntu24/logging.xml`) | `logging-format.yml` | Yes | `<logging><log_format>plain\|json\|plain,json</log_format></logging>` |
 | `internal-options` | `common/internal-options.conf` | `local-internal-options-baseline.yml` | No (locked) | Enforces `rootcheck.max_pid=32768`, 3× `*.remote_commands=0`, `wazuh_modules.unmask_credentials=0`; shares block `SOC5-LOCAL-INTERNAL-OPTIONS-BASELINE` |
 | `active-response` | `common/active-response.xml` | `active-response-posture.yml` | No (posture) | Default `<active-response><disabled>yes</disabled></active-response>`; optional `<repeated_offenders>`; rejects legacy WPK CA tags |
-| `labels` | `common/labels.xml` | `agent-labels.yml` | Yes | Opt-in `<labels><label key="..." [hidden="yes\|no"]>...</label></labels>` (empty `common/labels.xml` is a safe no-op until overridden) |
-| `agent-local-flags` | `common/agent-local-flags.xml` | `agent-local-flags.yml` | Yes | Opt-in local-only `<agent>` flags (`config-profile`, `notify_time`, `auto_restart`, `stats_report`, `config_report`); rejects all protected `<agent>` children (`manager`, `ssl`, `enrollment`, `batch`, etc.) |
+| `labels` | `common/labels.xml` | `agent-labels.yml` | Deferred *(ownership)* | Opt-in `<labels><label key="..." [hidden="yes\|no"]>...</label></labels>` (empty `common/labels.xml` is a safe no-op until overridden). Explicit removal is deferred because XML `<label>` entries lack ownership markers. |
+| `agent-local-flags` | `common/agent-local-flags.xml` | `agent-local-flags.yml` | Deferred *(ownership)* | Opt-in local-only `<agent>` flags (`config-profile`, `notify_time`, `auto_restart`, `stats_report`, `config_report`); rejects all protected `<agent>` children (`manager`, `ssl`, `enrollment`, `batch`, etc.). Explicit removal is deferred to prevent deleting vendor-installed `<agent><config-profile>`. |
 | `agent-upgrade` | `common/agent-upgrade.xml` | `agent-upgrade-wpk.yml` | No (posture) | Keeps native WPK upgrades & CA verification enabled; omitting `<ca_store>` preserves existing/migrated custom CA stores (`etc/wpk_root.pem` fallback); strips & rejects banned 4.x `notification_wait_*` tags |
 
-- **Backward compatibility during migration:** All six legacy YAML files (`configurations/*.yml`) remain intact and supported until live migration equivalence is confirmed on all target OSs. Shared-ID callers passing `soc5_config_overrides['agent-local-flags']` fall back cleanly to `agent-local-flags.yml` unless an explicit host/group/OS native override also exists (which fails closed as a conflict). Selecting a native component alongside its legacy alias in the same run fails closed.
+- **Backward compatibility during migration:** All six legacy YAML files (`configurations/*.yml`) remain intact and supported until live migration equivalence is confirmed on all target OSs. Shared-ID callers passing `soc5_config_overrides['agent-local-flags']` fall back cleanly to `agent-local-flags.yml` unless an explicit host/group/OS native override also exists (which fails closed as a conflict). Passing `soc5_config_overrides` for native-only IDs (`active-response`, `labels`, `agent-upgrade`, `logging`, `internal-options`) fails closed instead of being silently ignored. `exclude` lists are alias-aware across native and legacy IDs. Selecting a native component alongside its legacy alias in the same run fails closed.
 
 ### Deterministic 5-Tier File Precedence (One Authoritative Source per Component)
 
@@ -106,8 +106,8 @@ Effective additive list = `(base + os + class + env + host) | unique | differenc
 - **Select 1 or more native components (never modifies/deletes omitted units):**
   `-e '{"soc5_config_select": ["active-response", "agent-upgrade", "internal-options"]}'`
   `-e '{"soc5_config_select": ["logging"]}'`
-- **Explicitly remove permitted opt-in components (`logging`, `labels`, `agent-local-flags`):**
-  `-e '{"soc5_config_remove": ["logging"]}'` or `-e '{"soc5_config_remove": ["labels", "agent-local-flags"]}'` *(omitting a component from selection never removes it)*
+- **Explicitly remove ownership-safe opt-in components (`logging` only; `labels` and `agent-local-flags` removal is deferred):**
+  `-e '{"soc5_config_remove": ["logging"]}'` *(omitting a component from selection never removes it)*
 - **Explicit single-group native file override:**
   `-e soc5_config_group_override=staging -e '{"soc5_config_select": ["labels"]}'`
 - **APT-only execution (zero unrelated config changes, zero service restart):**

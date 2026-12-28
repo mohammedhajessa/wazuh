@@ -58,9 +58,18 @@ SUPPORTED_NATIVE_COMPONENTS = frozenset({
 })
 REMOVABLE_NATIVE_COMPONENTS = frozenset({
     "logging",
-    "labels",
-    "agent-local-flags",
 })
+DEFERRED_REMOVAL_REASONS = {
+    "labels": (
+        "Explicit removal of 'labels' is deferred because XML <label> elements lack ownership markers "
+        "and removing all <label> entries could delete pre-existing unmanaged labels."
+    ),
+    "agent-local-flags": (
+        "Explicit removal of 'agent-local-flags' is deferred because <agent><config-profile> is installed "
+        "by the official Wazuh DEB package and removing <agent> flags without ownership markers would destroy "
+        "vendor-installed OS configuration profiles."
+    ),
+}
 NATIVE_TO_LEGACY_ALIAS = {
     "logging": "logging-format",
     "internal-options": "local-internal-options-baseline",
@@ -822,6 +831,8 @@ def compile_native_agent_upgrade_xml(xml_path: str, host_ctx: dict) -> dict:
 
 def compile_native_removal_unit(comp_id: str, host_ctx: dict) -> dict:
     """Compile an explicit removal unit for a permitted opt-in native component."""
+    if comp_id in DEFERRED_REMOVAL_REASONS:
+        raise ValueError(DEFERRED_REMOVAL_REASONS[comp_id])
     if comp_id not in REMOVABLE_NATIVE_COMPONENTS:
         raise ValueError(
             f"Explicit removal of configuration component '{comp_id}' is not permitted "
@@ -865,78 +876,6 @@ def compile_native_removal_unit(comp_id: str, host_ctx: dict) -> dict:
                 },
             ],
         }
-    if comp_id == "labels":
-        return {
-            "api_version": "soc5.config/v1",
-            "id": f"remove-{comp_id}",
-            "description": "Explicit removal of local <labels><label> entries (preserves unmanaged children)",
-            "domain": "wazuh_local_config",
-            "enabled_by_default": False,
-            "restart_required": True,
-            "validation_profile": "wazuh_agent_xml",
-            "dependencies": [],
-            "conflicts": ["labels", "agent-labels"],
-            "target": {
-                "path": f"{base_dir}/etc/ossec.conf",
-                "format": "xml",
-                "create_if_missing": False,
-            },
-            "operations": [
-                {
-                    "op": "xml_ensure_absent",
-                    "selector": {
-                        "root": "ossec_config",
-                        "path": "labels",
-                        "match_policy": "all",
-                    },
-                    "children": ["label"],
-                },
-                {
-                    "op": "xml_ensure_absent",
-                    "selector": {
-                        "root": "ossec_config",
-                        "path": "labels",
-                        "match_policy": "all",
-                    },
-                    "preserve_unmanaged_children": True,
-                },
-            ],
-        }
-    if comp_id == "agent-local-flags":
-        return {
-            "api_version": "soc5.config/v1",
-            "id": f"remove-{comp_id}",
-            "description": "Explicit removal of local-only <agent> flags (preserves manager, ssl, enrollment, batch)",
-            "domain": "wazuh_local_config",
-            "enabled_by_default": False,
-            "restart_required": True,
-            "validation_profile": "wazuh_agent_xml",
-            "dependencies": [],
-            "conflicts": ["agent-local-flags"],
-            "target": {
-                "path": f"{base_dir}/etc/ossec.conf",
-                "format": "xml",
-                "create_if_missing": False,
-            },
-            "operations": [
-                {
-                    "op": "xml_ensure_absent",
-                    "selector": {
-                        "root": "ossec_config",
-                        "path": "agent",
-                        "has_child": "manager",
-                        "match_policy": "first",
-                    },
-                    "children": [
-                        "config-profile",
-                        "notify_time",
-                        "auto_restart",
-                        "stats_report",
-                        "config_report",
-                    ],
-                },
-            ],
-        }
     raise ValueError(f"Unsupported removal component '{comp_id}'.")
 
 
@@ -973,7 +912,13 @@ def compile_catalog_plan(req: dict) -> dict:
     explicit_select = [str(s).strip() for s in (req.get("select") or []) if str(s).strip()]
     explicit_remove = [str(s).strip() for s in (req.get("remove") or []) if str(s).strip()]
     select_extra = [str(s).strip() for s in (req.get("select_extra") or []) if str(s).strip()]
-    exclude = {str(s).strip() for s in (req.get("exclude") or []) if str(s).strip()}
+    raw_exclude = {str(s).strip() for s in (req.get("exclude") or []) if str(s).strip()}
+    exclude = set(raw_exclude)
+    for ex_id in raw_exclude:
+        if ex_id in NATIVE_TO_LEGACY_ALIAS:
+            exclude.add(NATIVE_TO_LEGACY_ALIAS[ex_id])
+        if ex_id in LEGACY_TO_NATIVE_ALIAS:
+            exclude.add(LEGACY_TO_NATIVE_ALIAS[ex_id])
     selection_mode = str(req.get("selection_mode") or "auto").strip().lower()
     if selection_mode not in ("auto", "default", "explicit", "none"):
         raise ValueError(f"Invalid selection_mode '{selection_mode}' (expected auto|default|explicit|none).")
@@ -1076,6 +1021,12 @@ def compile_catalog_plan(req: dict) -> dict:
     # Resolve selected IDs through 5-tier deterministic precedence (host -> group -> os -> common -> legacy YAML)
     final_selected_ids: list[str] = []
     for uid in selected_ids:
+        if uid in overrides and overrides.get(uid) and uid not in raw_units:
+            raise ValueError(
+                f"Unsupported soc5_config_overrides for native component '{uid}': "
+                f"override native components via files under configurations/{{hosts,groups,<os>}}/{uid}.{{xml,conf}} "
+                f"(or select the legacy YAML unit ID during migration)."
+            )
         native_hit = resolve_native_source(catalog_dir, uid, host_ctx, group_override)
         has_legacy_override = uid in compiled_catalog and bool(overrides.get(uid))
         if native_hit is not None:

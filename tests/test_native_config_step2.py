@@ -296,18 +296,26 @@ class TestNativeConfigStep2Migration(unittest.TestCase):
         _, res_cross, _ = self._run(ep_leg, catalog_dir=cat, select=["labels"], group_override="staging")
         self.assertFalse(res_cross["changed"])
 
-        # Explicit removal matches legacy state: absent byte-for-byte
-        _, _, rem_leg = self._run(
-            ep_leg,
-            catalog_dir=cat,
-            select=["agent-labels"],
-            overrides={"agent-labels": {"state": "absent"}},
-        )
-        _, res_rem_nat, rem_nat = self._run(ep_nat, catalog_dir=cat, remove=["labels"])
-        self.assertTrue(res_rem_nat["changed"])
-        self.assertEqual(rem_nat, rem_leg)
-        self.assertNotIn("<labels>", rem_nat)
-        self.assertIn("<syscheck>", rem_nat)
+        # Explicit removal of labels is deferred (cannot guarantee ownership of pre-existing <label> entries)
+        with self.assertRaisesRegex(ValueError, "deferred"):
+            compiler.compile_catalog_plan(
+                {
+                    "catalog_dir": cat,
+                    "remove": ["labels"],
+                    "host_context": {"wazuh_agent_base_dir": "/var/ossec"},
+                }
+            )
+
+        # Passing soc5_config_overrides for native-only ID 'labels' fails closed (never silently ignored)
+        with self.assertRaisesRegex(ValueError, "Unsupported soc5_config_overrides"):
+            compiler.compile_catalog_plan(
+                {
+                    "catalog_dir": cat,
+                    "select": ["labels"],
+                    "overrides": {"labels": {"state": "absent"}},
+                    "host_context": {"wazuh_agent_base_dir": "/var/ossec"},
+                }
+            )
 
         # Validation guardrails
         bad_cat = os.path.join(self.tmp.name, "lbl_bad")
@@ -429,15 +437,32 @@ class TestNativeConfigStep2Migration(unittest.TestCase):
                 }
             )
 
-        # Explicit removal removes ONLY local flags while keeping <agent>, <manager>, <ssl>, <enrollment>, <batch>
-        _, res_rem, rem_out = self._run(ep_nat, catalog_dir=cat, hostname="web-01", remove=["agent-local-flags"])
-        self.assertTrue(res_rem["changed"])
-        for tag in ("<config-profile>", "<notify_time>", "<auto_restart>", "<stats_report>", "<config_report>"):
-            self.assertNotIn(tag, rem_out)
-        self.assertIn("<endpoint>192.168.123.193:1517/wazuh-manager/</endpoint>", rem_out)
-        self.assertIn("<verify_host>yes</verify_host>", rem_out)
-        self.assertIn("<enrollment>", rem_out)
-        self.assertIn("<batch>", rem_out)
+        # Explicit removal of agent-local-flags is deferred (protects vendor-installed <config-profile>)
+        with self.assertRaisesRegex(ValueError, "deferred"):
+            compiler.compile_catalog_plan(
+                {
+                    "catalog_dir": cat,
+                    "remove": ["agent-local-flags"],
+                    "host_context": {"wazuh_agent_base_dir": "/var/ossec"},
+                }
+            )
+
+        # Alias-aware exclude: excluding native 'active-response' excludes legacy 'active-response-posture' in auto mode
+        comp_excl = compiler.compile_catalog_plan(
+            {
+                "catalog_dir": REAL_CATALOG_DIR,
+                "exclude": ["active-response"],
+                "host_context": {
+                    "os_distribution": "Ubuntu",
+                    "os_version": "26.04",
+                    "os_major_version": "26",
+                    "arch": "x86_64",
+                    "wazuh_agent_base_dir": "/var/ossec",
+                },
+            }
+        )
+        self.assertNotIn("active-response-posture", comp_excl["plan"]["selected_ids"])
+        self.assertIn("agent-upgrade-wpk", comp_excl["plan"]["selected_ids"])
 
         # Ownership & schema guardrails: protected <agent> children MUST fail closed
         bad_cat = os.path.join(self.tmp.name, "alf_bad")

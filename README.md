@@ -109,7 +109,7 @@ ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 \
 ansible-playbook playbooks/configure.yml --limit lab-ubuntu24-01 \
   -e '{"soc5_config_select": ["logging"]}'
 
-# Explicitly remove permitted opt-in components (logging, labels, agent-local-flags)
+# Explicitly remove ownership-safe opt-in logging (labels & agent-local-flags removal is deferred)
 ansible-playbook playbooks/configure.yml --limit lab-ubuntu24-01 \
   -e '{"soc5_config_remove": ["logging"]}'
 

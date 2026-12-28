@@ -273,39 +273,47 @@
             that:
               - not (wazuh_local_config_summary.config_changed | bool)
 
-        - name: Scenario 3 | Explicitly remove labels & agent-local-flags via soc5_config_remove
-          ansible.builtin.include_role:
-            name: wazuh_local_config
-          vars:
-            wazuh_agent_base_dir: "{{ _s1_nat.base_dir }}"
-            wazuh_agent_identity_files: "{{ _s1_nat.identity_files }}"
-            wazuh_agent_state_file: "{{ _s1_nat.state_file }}"
-            wazuh_local_config_lock_file: "{{ _it_root.path }}/s1_nat.lock"
-            wazuh_local_config_become: false
-            wazuh_local_config_skip_dpkg_check: true
-            wazuh_local_config_run_core_validation: false
-            wazuh_local_config_service_restart_command: "true"
-            soc5_config_remove: ["labels", "agent-local-flags"]
-            ansible_facts:
-              distribution: "Debian"
-              distribution_version: "13.8"
-              distribution_major_version: "13"
-              architecture: "x86_64"
-              python:
-                executable: "{{ ansible_playbook_python }}"
+        - name: Scenario 3 | Confirm deferred removal of labels & agent-local-flags fails closed (ownership safety)
+          block:
+            - name: Scenario 3 | Attempt soc5_config_remove for labels and agent-local-flags
+              ansible.builtin.include_role:
+                name: wazuh_local_config
+              vars:
+                wazuh_agent_base_dir: "{{ _s1_nat.base_dir }}"
+                wazuh_agent_identity_files: "{{ _s1_nat.identity_files }}"
+                wazuh_agent_state_file: "{{ _s1_nat.state_file }}"
+                wazuh_local_config_lock_file: "{{ _it_root.path }}/s1_nat.lock"
+                wazuh_local_config_become: false
+                wazuh_local_config_skip_dpkg_check: true
+                wazuh_local_config_run_core_validation: false
+                wazuh_local_config_service_restart_command: "true"
+                soc5_config_remove: ["labels", "agent-local-flags"]
+                ansible_facts:
+                  distribution: "Debian"
+                  distribution_version: "13.8"
+                  distribution_major_version: "13"
+                  architecture: "x86_64"
+                  python:
+                    executable: "{{ ansible_playbook_python }}"
+            - name: Scenario 3 | Fail if deferred removal was not blocked
+              ansible.builtin.fail:
+                msg: "Expected deferred removal of labels/agent-local-flags to fail closed!"
+          rescue:
+            - name: Scenario 3 | Assert deferred removal surfaced explicit ownership-safety message
+              ansible.builtin.assert:
+                that:
+                  - "'deferred' in (ansible_failed_result.msg | default(''))"
 
-        - name: Scenario 3 | Slurp ossec.conf after explicit removal
+        - name: Scenario 3 | Verify ossec.conf remains intact after blocked removal
           ansible.builtin.slurp:
             src: "{{ _s1_nat.base_dir }}/etc/ossec.conf"
           register: _s3_xml
 
-        - name: Scenario 3 | Assert labels & local flags removed while <manager>/<ssl>/<active-response>/<agent-upgrade> intact
+        - name: Scenario 3 | Assert labels, flags, manager, active-response, and agent-upgrade remain intact
           ansible.builtin.assert:
             that:
-              - "'<labels>' not in (_s3_xml.content | b64decode)"
-              - "'<config-profile>' not in (_s3_xml.content | b64decode)"
-              - "'<notify_time>' not in (_s3_xml.content | b64decode)"
-              - "'<stats_report>' not in (_s3_xml.content | b64decode)"
+              - "'<label hidden=\"no\" key=\"env\">staging</label>' in (_s3_xml.content | b64decode)"
+              - "'<config-profile>debian13, lab</config-profile>' in (_s3_xml.content | b64decode)"
               - "'<manager>' in (_s3_xml.content | b64decode)"
               - "'<active-response>' in (_s3_xml.content | b64decode)"
               - "'<agent-upgrade>' in (_s3_xml.content | b64decode)"
