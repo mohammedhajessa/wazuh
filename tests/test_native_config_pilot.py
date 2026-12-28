@@ -179,21 +179,10 @@ class TestNativeConfigPilotAdapter(unittest.TestCase):
         self.assertIn("rootcheck.max_pid=32768", lio_text)
         self.assertIn("wazuh_modules.unmask_credentials=0", lio_text)
 
-        # Running legacy local-internal-options-baseline afterwards MUST produce changed=0 (seamless migration!)
-        c_leg = compiler.compile_catalog_plan(
-            {
-                "catalog_dir": REAL_CATALOG_DIR,
-                "policy_file": REAL_POLICY_FILE,
-                "select": ["local-internal-options-baseline"],
-                "allowed_roots": [self.etc],
-                "backup_root": self.backup_root,
-                "lock_file": self.lock_file,
-                "host_context": ctx26,
-            }
-        )
-        res_leg = engine.execute_transaction(c_leg["plan"], check_mode=False)
-        self.assertTrue(res_leg["ok"])
-        self.assertFalse(res_leg["changed"])
+        # Repeat run of native internal-options MUST produce changed=0 (strict idempotency)
+        res_nat2 = engine.execute_transaction(c_nat["plan"], check_mode=False)
+        self.assertTrue(res_nat2["ok"])
+        self.assertFalse(res_nat2["changed"])
 
     def test_five_tier_precedence_host_group_os_common_legacy(self) -> None:
         cat = os.path.join(self.tmp.name, "catalog")
@@ -204,6 +193,20 @@ class TestNativeConfigPilotAdapter(unittest.TestCase):
             fh.write("<logging><log_format>json</log_format></logging>\n")
         with open(os.path.join(cat, "hosts", "special-host", "logging.xml"), "w", encoding="utf-8") as fh:
             fh.write("<logging><log_format>plain</log_format></logging>\n")
+        # Synthetic custom YAML unit in temp catalog to verify Tier-5 YAML fallback still works
+        with open(os.path.join(cat, "logging-format.yml"), "w", encoding="utf-8") as fh:
+            fh.write(
+                "api_version: soc5.config/v1\n"
+                "id: logging-format\n"
+                "target:\n"
+                "  path: '{{ wazuh_agent_base_dir }}/etc/ossec.conf'\n"
+                "  format: xml\n"
+                "operations:\n"
+                "  - op: xml_set_text\n"
+                "    selector: { root: ossec_config, path: logging, match_policy: last, create_in: last_root }\n"
+                "    child: log_format\n"
+                "    value: plain\n"
+            )
 
         # 1. Host beats group, os, common
         c_host = compiler.compile_catalog_plan(
@@ -243,7 +246,7 @@ class TestNativeConfigPilotAdapter(unittest.TestCase):
         self.assertEqual(c_os["resolved_sources"]["logging"]["tier"], "os")
         self.assertEqual(c_os["plan"]["catalog"]["logging"]["operations"][0]["value"], "plain,json")
 
-        # 4. Common beats legacy YAML
+        # 4. Common beats Tier-5 YAML fallback
         c_com = compiler.compile_catalog_plan(
             {
                 "catalog_dir": cat,
@@ -254,7 +257,7 @@ class TestNativeConfigPilotAdapter(unittest.TestCase):
         )
         self.assertEqual(c_com["resolved_sources"]["logging"]["tier"], "common")
 
-        # 5. Legacy YAML fallback when native files absent
+        # 5. Tier-5 YAML fallback when native files absent
         os.unlink(os.path.join(cat, "common", "logging.xml"))
         c_leg = compiler.compile_catalog_plan(
             {

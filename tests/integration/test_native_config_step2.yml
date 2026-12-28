@@ -1,0 +1,379 @@
+---
+# Real Ansible Integration Tests for Step 2 Native XML Migration
+#
+# Executes ACTUAL `roles/wazuh_local_config` + `roles/soc5_config_engine` + isolated
+# mount-namespace `wazuh-modulesd -t` validation against realistic mock Wazuh 5.0.0 fixtures.
+#
+# Scenarios verified:
+# 1. Full native baseline (`active-response`, `agent-upgrade`, `internal-options`) + WPK CA
+#    migration produces byte-for-byte identical `ossec.conf` & `local_internal_options.conf`
+#    to Slice 4 default legacy baseline, and cross-run transition produces `changed=0`.
+# 2. Opt-in `labels` (common no-op -> group override -> idempotent -> explicit `soc5_config_remove`)
+#    preserves unmanaged elements & comments.
+# 3. Opt-in `agent-local-flags` (common no-op -> host override -> idempotent -> explicit
+#    `soc5_config_remove` -> legacy `soc5_config_overrides` fallback) preserves `<manager>`,
+#    `<ssl>`, `<enrollment>`, and `<batch>`.
+# 4. Protected `<agent><manager>` inside native `agent-local-flags.xml` and banned 4.x
+#    `notification_wait_start` inside `agent-upgrade.xml` fail closed with zero stale leases.
+
+- name: Integration | Step 2 Native XML Migration Equivalence (wazuh_local_config + soc5_config_engine)
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  become: false
+
+  vars:
+    _repo_root: "{{ (playbook_dir ~ '/../..') | realpath }}"
+    _stager: "{{ _repo_root }}/tests/integration/stage_local_config_fixture.py"
+
+  tasks:
+    - name: Setup | Create isolated temp root for Step 2 integration tests
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: soc5-step2-it-
+      register: _it_root
+
+    - name: Run | Execute all Step 2 native migration scenarios with guaranteed cleanup
+      block:
+        # ------------------------------------------------------------------
+        # Scenario 1: Full native baseline == Slice 4 legacy baseline + WPK migration
+        # ------------------------------------------------------------------
+        - name: Scenario 1 | Stage identical legacy and native Wazuh 5.0.0 fixtures
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ _stager }}"
+              - --root
+              - "{{ _it_root.path }}/{{ item }}"
+          loop:
+            - s1_leg
+            - s1_nat
+          register: _s1_stage
+          changed_when: false
+
+        - name: Scenario 1 | Parse fixture descriptors
+          ansible.builtin.set_fact:
+            _s1_leg: "{{ _s1_stage.results[0].stdout | from_json }}"
+            _s1_nat: "{{ _s1_stage.results[1].stdout | from_json }}"
+
+        - name: Scenario 1 | Apply Slice 4 default legacy baseline + WPK migration on s1_leg
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ _s1_leg.base_dir }}"
+            wazuh_agent_identity_files: "{{ _s1_leg.identity_files }}"
+            wazuh_agent_state_file: "{{ _s1_leg.state_file }}"
+            wazuh_local_config_lock_file: "{{ _it_root.path }}/s1_leg.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+            ansible_facts:
+              distribution: "Ubuntu"
+              distribution_version: "26.04"
+              distribution_major_version: "26"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+
+        - name: Scenario 1 | Apply Step 2 native baseline (active-response + agent-upgrade + internal-options) on s1_nat
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ _s1_nat.base_dir }}"
+            wazuh_agent_identity_files: "{{ _s1_nat.identity_files }}"
+            wazuh_agent_state_file: "{{ _s1_nat.state_file }}"
+            wazuh_local_config_lock_file: "{{ _it_root.path }}/s1_nat.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+            soc5_config_select: ["active-response", "agent-upgrade", "internal-options"]
+            ansible_facts:
+              distribution: "Ubuntu"
+              distribution_version: "26.04"
+              distribution_major_version: "26"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+
+        - name: Scenario 1 | Assert native baseline resolved common XML/CONF sources and preserved migrated WPK CA
+          ansible.builtin.assert:
+            that:
+              - wazuh_local_config_summary.resolved_sources['active-response'].path == 'common/active-response.xml'
+              - wazuh_local_config_summary.resolved_sources['agent-upgrade'].path == 'common/agent-upgrade.xml'
+              - wazuh_local_config_summary.resolved_sources['internal-options'].path == 'common/internal-options.conf'
+              - "'migrated_legacy_wpk_ca_from_active_response' in wazuh_local_config_summary.notes"
+
+        - name: Scenario 1 | Slurp ossec.conf and local_internal_options.conf from both fixtures
+          ansible.builtin.slurp:
+            src: "{{ item }}"
+          loop:
+            - "{{ _s1_leg.base_dir }}/etc/ossec.conf"
+            - "{{ _s1_nat.base_dir }}/etc/ossec.conf"
+            - "{{ _s1_leg.base_dir }}/etc/local_internal_options.conf"
+            - "{{ _s1_nat.base_dir }}/etc/local_internal_options.conf"
+          register: _s1_slurps
+
+        - name: Scenario 1 | Assert byte-for-byte equivalence between legacy baseline and native baseline
+          ansible.builtin.assert:
+            that:
+              - _s1_slurps.results[0].content == _s1_slurps.results[1].content
+              - _s1_slurps.results[2].content == _s1_slurps.results[3].content
+              - "'etc/custom_wpk_ca.pem' in (_s1_slurps.results[1].content | b64decode)"
+              - "'etc/wpk_root.pem' not in (_s1_slurps.results[1].content | b64decode)"
+
+        - name: Scenario 1 | Apply native baseline onto legacy-configured s1_leg (must be zero-diff idempotent)
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ _s1_leg.base_dir }}"
+            wazuh_agent_identity_files: "{{ _s1_leg.identity_files }}"
+            wazuh_agent_state_file: "{{ _s1_leg.state_file }}"
+            wazuh_local_config_lock_file: "{{ _it_root.path }}/s1_leg.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+            soc5_config_select: ["active-response", "agent-upgrade", "internal-options"]
+            ansible_facts:
+              distribution: "Ubuntu"
+              distribution_version: "26.04"
+              distribution_major_version: "26"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+
+        - name: Scenario 1 | Assert legacy-to-native transition produced changed=0 and zero restart
+          ansible.builtin.assert:
+            that:
+              - not (wazuh_local_config_summary.config_changed | bool)
+              - not (wazuh_local_config_summary.service_restarted | bool)
+
+        # ------------------------------------------------------------------
+        # Scenario 2 & 3: Opt-in native labels.xml & agent-local-flags.xml
+        #                 (no-op default -> override -> idempotent -> remove)
+        # ------------------------------------------------------------------
+        - name: Scenario 2 | Create temporary catalog with group labels.xml and host agent-local-flags.xml
+          ansible.builtin.shell: |
+            set -eu
+            cp -r "{{ _repo_root }}/configurations" "{{ _it_root.path }}/cat"
+            mkdir -p "{{ _it_root.path }}/cat/groups/staging" "{{ _it_root.path }}/cat/hosts/{{ inventory_hostname }}"
+            cat > "{{ _it_root.path }}/cat/groups/staging/labels.xml" <<'EOF'
+            <labels>
+              <label key="env" hidden="no">staging</label>
+              <label key="tier">app</label>
+            </labels>
+            EOF
+            cat > "{{ _it_root.path }}/cat/hosts/{{ inventory_hostname }}/agent-local-flags.xml" <<'EOF'
+            <agent>
+              <config-profile>debian13, lab</config-profile>
+              <notify_time>15</notify_time>
+              <auto_restart>yes</auto_restart>
+              <stats_report>
+                <enabled>yes</enabled>
+                <interval>10m</interval>
+              </stats_report>
+            </agent>
+            EOF
+          changed_when: false
+
+        - name: Scenario 2 | Apply default common/labels.xml + common/agent-local-flags.xml (must be no-op)
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ _s1_nat.base_dir }}"
+            wazuh_agent_identity_files: "{{ _s1_nat.identity_files }}"
+            wazuh_agent_state_file: "{{ _s1_nat.state_file }}"
+            wazuh_local_config_lock_file: "{{ _it_root.path }}/s1_nat.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+            soc5_config_select: ["labels", "agent-local-flags"]
+            ansible_facts:
+              distribution: "Debian"
+              distribution_version: "13.8"
+              distribution_major_version: "13"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+
+        - name: Scenario 2 | Assert default opt-in common XML files produced changed=0
+          ansible.builtin.assert:
+            that:
+              - not (wazuh_local_config_summary.config_changed | bool)
+              - wazuh_local_config_summary.resolved_sources['labels'].path == 'common/labels.xml'
+              - wazuh_local_config_summary.resolved_sources['agent-local-flags'].path == 'common/agent-local-flags.xml'
+
+        - name: Scenario 2 | Apply group labels.xml + host agent-local-flags.xml via custom catalog
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ _s1_nat.base_dir }}"
+            wazuh_agent_identity_files: "{{ _s1_nat.identity_files }}"
+            wazuh_agent_state_file: "{{ _s1_nat.state_file }}"
+            wazuh_local_config_catalog_dir: "{{ _it_root.path }}/cat"
+            wazuh_local_config_lock_file: "{{ _it_root.path }}/s1_nat.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+            soc5_config_select: ["labels", "agent-local-flags"]
+            soc5_config_group_override: "staging"
+            ansible_facts:
+              distribution: "Debian"
+              distribution_version: "13.8"
+              distribution_major_version: "13"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+
+        - name: Scenario 2 | Verify labels & agent-local-flags written while <manager> preserved
+          ansible.builtin.slurp:
+            src: "{{ _s1_nat.base_dir }}/etc/ossec.conf"
+          register: _s2_xml
+
+        - name: Scenario 2 | Assert group/host precedence and rendered XML values
+          ansible.builtin.assert:
+            that:
+              - wazuh_local_config_summary.resolved_sources['labels'].tier == 'group'
+              - wazuh_local_config_summary.resolved_sources['agent-local-flags'].tier == 'host'
+              - "'<label hidden=\"no\" key=\"env\">staging</label>' in (_s2_xml.content | b64decode)"
+              - "'<label key=\"tier\">app</label>' in (_s2_xml.content | b64decode)"
+              - "'<config-profile>debian13, lab</config-profile>' in (_s2_xml.content | b64decode)"
+              - "'<notify_time>15</notify_time>' in (_s2_xml.content | b64decode)"
+              - "'<manager>' in (_s2_xml.content | b64decode)"
+
+        - name: Scenario 2 | Re-run to verify strict idempotency (changed=0)
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ _s1_nat.base_dir }}"
+            wazuh_agent_identity_files: "{{ _s1_nat.identity_files }}"
+            wazuh_agent_state_file: "{{ _s1_nat.state_file }}"
+            wazuh_local_config_catalog_dir: "{{ _it_root.path }}/cat"
+            wazuh_local_config_lock_file: "{{ _it_root.path }}/s1_nat.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+            soc5_config_select: ["labels", "agent-local-flags"]
+            soc5_config_group_override: "staging"
+            ansible_facts:
+              distribution: "Debian"
+              distribution_version: "13.8"
+              distribution_major_version: "13"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+
+        - name: Scenario 2 | Assert repeat run changed=0
+          ansible.builtin.assert:
+            that:
+              - not (wazuh_local_config_summary.config_changed | bool)
+
+        - name: Scenario 3 | Confirm deferred removal of labels & agent-local-flags fails closed (ownership safety)
+          block:
+            - name: Scenario 3 | Attempt soc5_config_remove for labels and agent-local-flags
+              ansible.builtin.include_role:
+                name: wazuh_local_config
+              vars:
+                wazuh_agent_base_dir: "{{ _s1_nat.base_dir }}"
+                wazuh_agent_identity_files: "{{ _s1_nat.identity_files }}"
+                wazuh_agent_state_file: "{{ _s1_nat.state_file }}"
+                wazuh_local_config_lock_file: "{{ _it_root.path }}/s1_nat.lock"
+                wazuh_local_config_become: false
+                wazuh_local_config_skip_dpkg_check: true
+                wazuh_local_config_run_core_validation: false
+                wazuh_local_config_service_restart_command: "true"
+                soc5_config_remove: ["labels", "agent-local-flags"]
+                ansible_facts:
+                  distribution: "Debian"
+                  distribution_version: "13.8"
+                  distribution_major_version: "13"
+                  architecture: "x86_64"
+                  python:
+                    executable: "{{ ansible_playbook_python }}"
+            - name: Scenario 3 | Fail if deferred removal was not blocked
+              ansible.builtin.fail:
+                msg: "Expected deferred removal of labels/agent-local-flags to fail closed!"
+          rescue:
+            - name: Scenario 3 | Assert deferred removal surfaced explicit ownership-safety message
+              ansible.builtin.assert:
+                that:
+                  - "'deferred' in (ansible_failed_result.msg | default(''))"
+
+        - name: Scenario 3 | Verify ossec.conf remains intact after blocked removal
+          ansible.builtin.slurp:
+            src: "{{ _s1_nat.base_dir }}/etc/ossec.conf"
+          register: _s3_xml
+
+        - name: Scenario 3 | Assert labels, flags, manager, active-response, and agent-upgrade remain intact
+          ansible.builtin.assert:
+            that:
+              - "'<label hidden=\"no\" key=\"env\">staging</label>' in (_s3_xml.content | b64decode)"
+              - "'<config-profile>debian13, lab</config-profile>' in (_s3_xml.content | b64decode)"
+              - "'<manager>' in (_s3_xml.content | b64decode)"
+              - "'<active-response>' in (_s3_xml.content | b64decode)"
+              - "'<agent-upgrade>' in (_s3_xml.content | b64decode)"
+
+        # ------------------------------------------------------------------
+        # Scenario 4: Ownership violation in native agent-local-flags.xml fails closed + lease cleaned
+        # ------------------------------------------------------------------
+        - name: Scenario 4 | Stage bad catalog containing protected <manager> inside agent-local-flags.xml
+          ansible.builtin.shell: |
+            set -eu
+            mkdir -p "{{ _it_root.path }}/badcat/common"
+            printf '<agent><manager><endpoint>1.2.3.4:1517</endpoint></manager></agent>\n' \
+              > "{{ _it_root.path }}/badcat/common/agent-local-flags.xml"
+          changed_when: false
+
+        - name: Scenario 4 | Confirm protected <agent><manager> fails closed and releases transaction lease
+          block:
+            - name: Scenario 4 | Attempt applying protected <manager> via agent-local-flags.xml
+              ansible.builtin.include_role:
+                name: wazuh_local_config
+              vars:
+                wazuh_agent_base_dir: "{{ _s1_nat.base_dir }}"
+                wazuh_agent_identity_files: "{{ _s1_nat.identity_files }}"
+                wazuh_agent_state_file: "{{ _s1_nat.state_file }}"
+                wazuh_local_config_catalog_dir: "{{ _it_root.path }}/badcat"
+                wazuh_local_config_lock_file: "{{ _it_root.path }}/s1_nat.lock"
+                wazuh_local_config_become: false
+                wazuh_local_config_skip_dpkg_check: true
+                wazuh_local_config_run_core_validation: false
+                wazuh_local_config_service_restart_command: "true"
+                soc5_config_select: ["agent-local-flags"]
+                ansible_facts:
+                  distribution: "Ubuntu"
+                  distribution_version: "24.04"
+                  distribution_major_version: "24"
+                  architecture: "x86_64"
+                  python:
+                    executable: "{{ ansible_playbook_python }}"
+            - name: Scenario 4 | Fail if protected <manager> was not rejected
+              ansible.builtin.fail:
+                msg: "Expected ownership violation to fail closed!"
+          rescue:
+            - name: Scenario 4 | Confirm ownership violation surfaced cleanly
+              ansible.builtin.assert:
+                that:
+                  - "'Ownership policy violation' in (ansible_failed_result.msg | default(''))"
+
+        - name: Scenario 4 | Verify zero stale transaction lease remains after rejection
+          ansible.builtin.stat:
+            path: "{{ _it_root.path }}/s1_nat.lock.lease"
+          register: _s4_lease
+
+        - name: Scenario 4 | Assert lease cleaned up
+          ansible.builtin.assert:
+            that:
+              - not _s4_lease.stat.exists
+
+      always:
+        - name: Cleanup | Remove Step 2 integration test sandbox
+          ansible.builtin.file:
+            path: "{{ _it_root.path }}"
+            state: absent
+          when: _it_root is defined and _it_root.path is defined

@@ -22,7 +22,7 @@ Focused, single-tree Ansible automation for installing, enrolling, locally confi
 | `playbooks/install.yml` (`wazuh_install`, `wazuh_enrollment`) | **Verified** | Offline DEB transfer + official `v5.0.0` `_gpgbuilder` signature verifier + token-driven `--token-file` enrollment (token = single source of truth); verified on Ubuntu 24.04, Ubuntu 26.04, and Debian 13.x |
 | `playbooks/validate.yml` (`wazuh_validation`) | **Verified** | Strictly read-only 5-layer validation (package, identity, service/daemons, config/drift, 4-stage telemetry with bounded daily rotated `.log.gz` recovery) distinguishing `passed`, `failed`, `disabled`, `not_applicable`, and `unavailable` |
 | `configurations/`, `roles/soc5_config_engine/` & `playbooks/configure.yml` (`wazuh_local_config`) | **Verified** | Scoped endpoint-local Wazuh configuration catalog (`soc5.config/v1` + `wazuh-5.0-guardrails.yml`) with independent unit selection (`soc5_config_select`), isolated mount-namespace `wazuh-modulesd -t` + 4 `-c` daemon staged validation, full-lifecycle transaction leases, Core Validation (Layers 1–4), and verified rollback. Accepted on Ubuntu 24.04, Ubuntu 26.04, and Debian 13.8 (commit `0368075`). APT protection remains `unmanaged` by default; rollback recovery is verified in **simulated** tests only; **WPK+APT compatibility testing remains outstanding** (`docs/DECLARATIVE-CONFIG-ENGINE.md`) |
-| `tests/` (`test_*.py`, `tests/integration/`) | **Verified** | 41 Python unit tests (`test_native_config_pilot.py`, `test_os_detection.py`, `test_wazuh_validation.py`, `test_config_engine.py`, `test_wazuh_local_config.py`) + 4 real Ansible integration suites covering Slices 1–4 & Step 1 Native Pilot |
+| `tests/` (`test_*.py`, `tests/integration/`) | **Verified** | 46 Python unit tests (`test_native_config_step2.py`, `test_native_config_pilot.py`, `test_os_detection.py`, `test_wazuh_validation.py`, `test_config_engine.py`, `test_wazuh_local_config.py`) + 5 real Ansible integration suites covering Slices 1–4, Step 1 Native Pilot & Step 2 Native XML Migration |
 | `playbooks/tools.yml` & `playbooks/scripts.yml` | Planned | Small, independent native Ansible roles (`apt`, `copy`, `template`, `systemd`) implemented only when required: Auditd, Docker Listener prereqs, YARA, ClamAV, **Rustinel** (preserving official Wazuh Sigma & CTI/IOC detection), and custom scripts/systemd timers. Never auto-removes shared packages or stops externally managed services |
 | `playbooks/site.yml` | Planned | Thin orchestration playbook composing the core lifecycle playbooks |
 
@@ -91,38 +91,35 @@ ansible-playbook playbooks/install.yml --limit lab-ubuntu26-01 \
   -e wazuh_enrollment_token_file=/home/wazuh5/wazuh/certs/enroll.tok
 ```
 
-### 5. Apply Local Configuration (Native XML/CONF Step 1 Pilot + Existing YAML Units)
+### 5. Apply Local Configuration (Native XML/CONF Steps 1 & 2 + Retained Legacy YAML Units)
 
-See `docs/DECLARATIVE-CONFIG-ENGINE.md` for native `logging.xml` / `internal-options.conf` 5-tier precedence (`hosts/` → `groups/` → `<os>/` → `common/` → legacy YAML), additive inventory selection (`soc5_configurations_{base,os,class,env,host,exclude}`), isolated mount-namespace `wazuh-modulesd` staged validation, transaction locking, and verified rollback:
+See `docs/DECLARATIVE-CONFIG-ENGINE.md` for all six native local components (`logging`, `internal-options`, `active-response`, `labels`, `agent-local-flags`, `agent-upgrade`), 5-tier precedence (`hosts/` → `groups/` → `<os>/` → `common/` → legacy YAML), additive inventory selection (`soc5_configurations_{base,os,class,env,host,exclude}`), isolated mount-namespace `wazuh-modulesd` staged validation, transaction locking, and verified rollback:
 
 ```bash
 # Dry-run with unified diff & fail-closed isolated staged validation (zero writes, zero restart)
 ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 --check --diff
 
+# Apply full native baseline (equivalent to Slice 4 baseline; zero-diff idempotent on already-configured hosts)
+ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 --check --diff \
+  -e '{"soc5_config_select": ["active-response", "agent-upgrade", "internal-options"]}'
+ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 \
+  -e '{"soc5_config_select": ["active-response", "agent-upgrade", "internal-options"]}'
+
 # Apply native logging.xml ONLY (resolves ubuntu24/logging.xml on Ubuntu 24, common/logging.xml elsewhere)
-ansible-playbook playbooks/configure.yml --limit lab-ubuntu24-01 --check --diff \
-  -e '{"soc5_config_select": ["logging"]}'
 ansible-playbook playbooks/configure.yml --limit lab-ubuntu24-01 \
   -e '{"soc5_config_select": ["logging"]}'
 
-# Explicitly remove opt-in logging setting without touching unrelated config
+# Explicitly remove ownership-safe opt-in logging (labels & agent-local-flags removal is deferred)
 ansible-playbook playbooks/configure.yml --limit lab-ubuntu24-01 \
   -e '{"soc5_config_remove": ["logging"]}'
 
-# Apply native internal-options.conf ONLY (enforces all permanent & remote_commands=0 locks)
+# Apply a SINGLE native component (never modifies omitted components)
 ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 \
-  -e '{"soc5_config_select": ["internal-options"]}'
-
-# Apply a SINGLE legacy YAML unit (backward compatible)
-ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 \
-  -e '{"soc5_config_select": ["active-response-posture"]}'
+  -e '{"soc5_config_select": ["active-response"]}'
 
 # Apply APT upgrade protection pin ONLY (zero unrelated config changes, zero service restart)
 ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 --tags configure \
   -e wazuh_local_config_apt_only=true -e wazuh_local_config_apt_protection_state=present
-
-# Apply all approved baseline units (+ unified WPK legacy CA migration) on one endpoint
-ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01
 
 # Batched rollout across a group (1 host at a time)
 ansible-playbook playbooks/configure.yml --limit staging -e soc5_configure_serial=1
@@ -151,6 +148,7 @@ ansible-playbook -i tests/integration/inventory.yml tests/integration/test_os_de
 ansible-playbook -i tests/integration/inventory.yml tests/integration/test_wazuh_validation.yml
 ansible-playbook -i tests/integration/inventory.yml tests/integration/test_wazuh_local_config.yml
 ansible-playbook -i tests/integration/inventory.yml tests/integration/test_native_config_pilot.yml
+ansible-playbook -i tests/integration/inventory.yml tests/integration/test_native_config_step2.yml
 ```
 
 ---

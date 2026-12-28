@@ -16,7 +16,7 @@ wazuh_local_config_policy_file: ""
 
 # Selection & inventory override interface (forwarded cleanly to soc5_config_engine)
 # - soc5_config_select: explicit list of unit IDs (highest priority; overrides additive layers & defaults)
-# - soc5_config_remove: explicit removal list for permitted opt-in components (e.g. ["logging"])
+# - soc5_config_remove: explicit removal list for ownership-safe opt-in components (currently ["logging"]; labels & agent-local-flags deferred)
 # - soc5_config_select_extra: additional opt-in unit IDs to enable
 # - soc5_config_exclude: unit IDs to exclude
 # - soc5_config_group_override: optional explicit group directory under configurations/groups/<name>/
@@ -47,7 +47,7 @@ wazuh_local_config_always_validate_staged: false
 # Specialized operation 1: Legacy WPK CA migration from <active-response> to <agent-upgrade>
 # Values:
 # - auto (default): runs inside the same transaction ONLY when default baseline or
-#   active-response-posture / agent-upgrade-wpk is selected (never mutates ossec.conf when unrelated units run)
+#   active-response / agent-upgrade is selected (never mutates ossec.conf when unrelated units run)
 # - always: always include in transaction (allows standalone WPK migration runs)
 # - never: disabled
 wazuh_local_config_wpk_ca_migration_mode: "auto"

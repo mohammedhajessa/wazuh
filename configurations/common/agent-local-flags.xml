@@ -1,0 +1,10 @@
+<agent>
+  <!-- Opt-in local-only <agent> flags:
+         <config-profile>...</config-profile>
+         <notify_time>10</notify_time>
+         <auto_restart>yes|no</auto_restart>
+         <stats_report><enabled>yes|no</enabled><interval>10m</interval></stats_report>
+         <config_report><enabled>yes|no</enabled><interval>10m</interval></config_report>
+       Protected <agent> children (manager, ssl, enrollment, batch, server, etc.)
+       are strictly forbidden and rejected at compile time. -->
+</agent>

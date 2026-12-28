@@ -225,11 +225,11 @@ class TestWazuhCatalogSpecializedOpsAndNonInterference(unittest.TestCase):
         return out["plan"]
 
     def test_single_unit_selection_non_interference(self):
-        """Selecting ONLY active-response-posture must NOT create local_internal_options.conf or <agent-upgrade>."""
-        plan = self._compile(select=["active-response-posture"])
+        """Selecting ONLY active-response must NOT create local_internal_options.conf or <agent-upgrade>."""
+        plan = self._compile(select=["active-response"])
         res = CE.execute_transaction(plan, check_mode=False)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["selected_units"], ["active-response-posture"])
+        self.assertEqual(res["selected_units"], ["active-response"])
         self.assertFalse(os.path.exists(self.lio))
         with open(self.ossec, "r", encoding="utf-8") as fh:
             txt = fh.read()
@@ -304,11 +304,12 @@ class TestWazuhCatalogSpecializedOpsAndNonInterference(unittest.TestCase):
             self.assertEqual(fh.read(), SAMPLE_OSSEC)
 
     def test_security_locks_and_policy_guardrails_enforced(self):
-        # Attempting unmask_credentials=1 via override MUST fail
-        plan_bad_lock = self._compile(
-            select=["local-internal-options-baseline"],
-            overrides={"local-internal-options-baseline": {"unmask_credentials": "1"}},
-        )
+        # Attempting unmask_credentials=1 via native internal-options.conf MUST fail
+        bad_cat = os.path.join(self.tmp.name, "bad_lio_cat")
+        os.makedirs(os.path.join(bad_cat, "common"), exist_ok=True)
+        with open(os.path.join(bad_cat, "common", "internal-options.conf"), "w", encoding="utf-8") as fh:
+            fh.write("wazuh_modules.unmask_credentials=1\n")
+        plan_bad_lock = self._compile(catalog_dir=bad_cat, select=["internal-options"])
         with self.assertRaisesRegex(ValueError, "permanently locked"):
             CE.execute_transaction(plan_bad_lock, check_mode=True)
 
@@ -344,10 +345,10 @@ class TestWazuhCatalogSpecializedOpsAndNonInterference(unittest.TestCase):
                 for expr in assert_block.get("that", []):
                     self.assertNotIn(" if ", str(expr), f"Inline 'if' in assert.that ({fname}: {expr})")
 
-        with open(os.path.join(CATALOG_DIR, "local-internal-options-baseline.yml"), "r", encoding="utf-8") as fh:
-            lio_unit = yaml.safe_load(fh)
-        self.assertEqual(str(lio_unit["parameters"]["rootcheck_max_pid"]), "32768")
-        self.assertEqual(str(lio_unit["parameters"]["unmask_credentials"]), "0")
+        with open(os.path.join(CATALOG_DIR, "common", "internal-options.conf"), "r", encoding="utf-8") as fh:
+            lio_text = fh.read()
+        self.assertIn("rootcheck.max_pid=32768", lio_text)
+        self.assertIn("wazuh_modules.unmask_credentials=0", lio_text)
 
 
 if __name__ == "__main__":

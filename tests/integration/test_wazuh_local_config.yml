@@ -89,7 +89,7 @@
             soc5_expected_os_major_version: "13"
 
         # ---------------------------------------------------------------------
-        # Scenario 2: Single-unit selection (`active-response-posture`) + non-interference
+        # Scenario 2: Single-unit selection (`active-response`) + non-interference
         # ---------------------------------------------------------------------
         - name: Integration | Stage Scenario 2 fixture (independent single-unit test)
           ansible.builtin.command:
@@ -107,14 +107,14 @@
             checksum_algorithm: sha256
           register: s2_lio_before
 
-        - name: Integration | Apply ONLY active-response-posture (non-interference test)
+        - name: Integration | Apply ONLY active-response (non-interference test)
           ansible.builtin.include_role:
             name: wazuh_local_config
           vars:
             wazuh_agent_base_dir: "{{ s2.base_dir }}"
             wazuh_agent_identity_files: "{{ s2.identity_files }}"
             wazuh_agent_state_file: "{{ s2.state_file }}"
-            soc5_config_select: ["active-response-posture"]
+            soc5_config_select: ["active-response"]
             wazuh_local_config_wpk_ca_migration_mode: "never"
             wazuh_local_config_lock_file: "{{ lc_tmp.path }}/s2/engine.lock"
             wazuh_local_config_become: false
@@ -123,7 +123,7 @@
             wazuh_local_config_run_core_validation: false
             wazuh_local_config_service_restart_command: "true"
 
-        - name: Integration | Verify local_internal_options.conf is byte-identical after active-response-posture only
+        - name: Integration | Verify local_internal_options.conf is byte-identical after active-response only
           ansible.builtin.stat:
             path: "{{ s2.base_dir }}/etc/local_internal_options.conf"
             checksum_algorithm: sha256
@@ -133,7 +133,7 @@
           ansible.builtin.assert:
             that:
               - wazuh_local_config_summary.staged_validator_verified | bool
-              - wazuh_local_config_summary.selected_units == ['active-response-posture']
+              - wazuh_local_config_summary.selected_units == ['active-response']
               - wazuh_local_config_effective_lio == {}
               - s2_lio_after.stat.checksum == s2_lio_before.stat.checksum
 
@@ -247,24 +247,16 @@
               - not (wazuh_local_config_summary.service_restarted | bool)
 
         # ---------------------------------------------------------------------
-        # Scenario 4: Opt-in units (`agent-labels` + `logging-format`) add & remove
+        # Scenario 4: Opt-in native component (`logging`) add & remove
         # ---------------------------------------------------------------------
-        - name: Integration | Enable opt-in agent-labels & logging-format with overrides
+        - name: Integration | Enable opt-in native logging
           ansible.builtin.include_role:
             name: wazuh_local_config
           vars:
             wazuh_agent_base_dir: "{{ s3.base_dir }}"
             wazuh_agent_identity_files: "{{ s3.identity_files }}"
             wazuh_agent_state_file: "{{ s3.state_file }}"
-            soc5_config_select: ["agent-labels", "logging-format"]
-            soc5_config_overrides:
-              agent-labels:
-                state: present
-                items:
-                  - { key: "env", value: "staging", hidden: "no" }
-              logging-format:
-                state: present
-                log_format: "plain,json"
+            soc5_config_select: ["logging"]
             wazuh_local_config_wpk_ca_migration_mode: "never"
             wazuh_local_config_lock_file: "{{ lc_tmp.path }}/s3/engine.lock"
             wazuh_local_config_become: false
@@ -273,17 +265,14 @@
             wazuh_local_config_run_core_validation: false
             wazuh_local_config_service_restart_command: "echo restarted >> {{ s3_restart_log }}"
 
-        - name: Integration | Remove opt-in agent-labels & logging-format cleanly
+        - name: Integration | Remove opt-in native logging cleanly
           ansible.builtin.include_role:
             name: wazuh_local_config
           vars:
             wazuh_agent_base_dir: "{{ s3.base_dir }}"
             wazuh_agent_identity_files: "{{ s3.identity_files }}"
             wazuh_agent_state_file: "{{ s3.state_file }}"
-            soc5_config_select: ["agent-labels", "logging-format"]
-            soc5_config_overrides:
-              agent-labels: { state: absent }
-              logging-format: { state: absent }
+            soc5_config_remove: ["logging"]
             wazuh_local_config_wpk_ca_migration_mode: "never"
             wazuh_local_config_lock_file: "{{ lc_tmp.path }}/s3/engine.lock"
             wazuh_local_config_become: false
@@ -568,7 +557,7 @@
             wazuh_agent_base_dir: "{{ s10.base_dir }}"
             wazuh_agent_identity_files: "{{ s10.identity_files }}"
             wazuh_agent_state_file: "{{ s10.state_file }}"
-            soc5_config_select: ["active-response-posture"]
+            soc5_config_select: ["active-response"]
             wazuh_local_config_wpk_ca_migration_mode: "never"
             wazuh_local_config_lock_file: "{{ lc_tmp.path }}/s10/engine.lock"
             wazuh_local_config_become: false
