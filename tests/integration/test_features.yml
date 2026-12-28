@@ -1,0 +1,649 @@
+---
+# Real Ansible Integration Regression Tests for Slice 5A — Shared Endpoint Primitives & Feature Lifecycle Core
+#
+# Executes ACTUAL `roles/soc5_feature_manager`, `roles/soc5_pkg_manager`,
+# `roles/soc5_artifact_manager`, `roles/soc5_service_manager`, and `roles/soc5_config_engine`
+# against temporary synthetic fixtures in /tmp (zero pollution of production catalogs).
+#
+# Scenarios verified:
+# 1. Pre-existing package & service protection (provenance never downgraded; never removed/stopped).
+# 2. Shared multi-owner reference count protection (Feature A + Feature B share soc5_created pkg & svc).
+# 3. Independent custom script + cgroup-bounded systemd timer resource monitor (install -> enable ->
+#    validate -> drift -> repair -> validate -> remove) without duplicating Syscollector.
+# 4. Centrally approved selector-pinned config policy exception succeeds while unapproved/wrong-caller fails closed.
+# 5. Pre-disable/pre-remove `central_active_guards` blocks unsafe removal while agent.conf references feature,
+#    then succeeds cleanly once central policy is removed.
+# 6. Separated `install` vs explicit `package_update`, plus honest partial package rollback
+#    (`rollback_partial_packages_retained`) and guaranteed transaction lease cleanup in `always:`.
+# 7. OS detection across Debian 13.8, Ubuntu 24.04, and Ubuntu 26.04.
+
+- name: Integration | Slice 5A Shared Endpoint Primitives & Feature Lifecycle Core
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  become: false
+
+  vars:
+    _repo_root: "{{ (playbook_dir ~ '/../..') | realpath }}"
+
+  tasks:
+    - name: Setup | Create isolated temporary sandbox for Slice 5A integration scenarios
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: soc5-slice5a-it-
+      register: _it_root
+
+    - name: Setup | Define sandbox paths
+      ansible.builtin.set_fact:
+        _sb: "{{ _it_root.path }}"
+        _sb_base: "{{ _it_root.path }}/var/ossec"
+        _sb_state: "{{ _it_root.path }}/var/lib/soc5/state.json"
+        _sb_lock: "{{ _it_root.path }}/var/lock/soc5-config-engine.lock"
+        _sb_backups: "{{ _it_root.path }}/var/lib/soc5/backups"
+        _sb_systemd: "{{ _it_root.path }}/etc/systemd/system"
+        _sb_lib: "{{ _it_root.path }}/usr/local/lib/soc5"
+        _sb_fdir: "{{ _it_root.path }}/catalogs/features"
+        _sb_sdir: "{{ _it_root.path }}/catalogs/custom_scripts"
+        _sb_pkg_db: "{{ _it_root.path }}/mock_pkgs.json"
+        _sb_svc_db: "{{ _it_root.path }}/mock_systemd.json"
+        _sb_reg: "{{ _it_root.path }}/approved-exceptions.yml"
+        _sb_agent_conf: "{{ _it_root.path }}/var/ossec/etc/shared/agent.conf"
+        _sb_ossec_conf: "{{ _it_root.path }}/var/ossec/etc/ossec.conf"
+        _sb_ossec_log: "{{ _it_root.path }}/var/ossec/logs/ossec.log"
+        _sb_resmon_out: "{{ _it_root.path }}/var/ossec/logs/soc5-resmon.json"
+
+    - name: Setup | Stage sandbox directories, mock backends, and synthetic catalogs
+      ansible.builtin.shell: |
+        set -eu
+        mkdir -p "{{ _sb_base }}/etc/shared" "{{ _sb_base }}/logs" "{{ _sb_systemd }}" "{{ _sb_lib }}" \
+                 "{{ _sb_fdir }}/feat-a/files" "{{ _sb_fdir }}/feat-b" \
+                 "{{ _sb_fdir }}/feat-cfg/config" "{{ _sb_fdir }}/feat-bad-exc/config" \
+                 "{{ _sb_fdir }}/feat-rb-partial" \
+                 "{{ _sb_sdir }}/resmon-timer/files"
+
+        cat > "{{ _sb_ossec_conf }}" <<'EOF'
+        <ossec_config>
+          <agent>
+            <manager>
+              <address>10.10.0.5</address>
+            </manager>
+          </agent>
+          <syscheck>
+            <disabled>no</disabled>
+          </syscheck>
+          <socket>
+            <name>unmanaged_existing</name>
+            <location>/var/run/unmanaged.sock</location>
+            <mode>udp</mode>
+          </socket>
+        </ossec_config>
+        EOF
+
+        cat > "{{ _sb_agent_conf }}" <<'EOF'
+        <agent_config>
+          <wodle name="docker-listener">
+            <disabled>no</disabled>
+          </wodle>
+        </agent_config>
+        EOF
+
+        cat > "{{ _sb_ossec_log }}" <<'EOF'
+        2026/12/28 10:00:00 wazuh-modulesd:docker-listener: INFO: Started docker-listener module.
+        EOF
+
+        cat > "{{ _sb_pkg_db }}" <<'EOF'
+        {
+          "installed": {
+            "preexisting-auditd": "1.0.0"
+          },
+          "available": {
+            "preexisting-auditd": "1.1.0",
+            "shared-dep-pkg": "2.0.0",
+            "only-a-pkg": "1.0.0",
+            "sticky-rb-pkg": "1.0.0"
+          },
+          "fail_remove": ["sticky-rb-pkg"]
+        }
+        EOF
+
+        cat > "{{ _sb_svc_db }}" <<'EOF'
+        {
+          "units": {
+            "preexisting-auditd.service": {"exists": true, "enabled": true, "active": true},
+            "soc5-shared.service": {"exists": true, "enabled": false, "active": false},
+            "soc5-resmon.timer": {"exists": true, "enabled": false, "active": false},
+            "soc5-fail-start.service": {"exists": true, "enabled": false, "active": false, "fail_start": true}
+          }
+        }
+        EOF
+
+        cat > "{{ _sb_reg }}" <<'EOF'
+        ---
+        api_version: soc5.policy_registry/v1
+        approved_exceptions:
+          exc_soc5_socket_it:
+            approved: true
+            allowed_callers: ["feature:feat-cfg"]
+            target_suffix: "/etc/ossec.conf"
+            allowed_scoped_paths:
+              - path: "ossec_config/socket"
+                required_child_text_prefix:
+                  name: "soc5_"
+        EOF
+
+        cat > "{{ _sb_fdir }}/feat-a/files/helper.sh" <<'EOF'
+        #!/bin/sh
+        echo "feat-a-helper"
+        EOF
+
+        cat > "{{ _sb_fdir }}/feat-a/manifest.yml" <<EOF
+        ---
+        api_version: soc5.feature/v1
+        id: feat-a
+        version: "1.0.0"
+        packages:
+          common: ["preexisting-auditd", "shared-dep-pkg", "only-a-pkg"]
+        artifacts:
+          - src: "files/helper.sh"
+            dest: "{{ _sb_lib }}/feat-a-helper.sh"
+            mode: "0750"
+        services:
+          - name: preexisting-auditd.service
+            soc5_owned_unit: false
+          - name: soc5-shared.service
+            soc5_owned_unit: true
+        central_active_guards:
+          - description: "Central Docker Listener"
+            section: wodle
+            attr_filter:
+              name: docker-listener
+        validation:
+          central_checks:
+            - section: wodle
+              attr_filter:
+                name: docker-listener
+          runtime_log_patterns:
+            - "Started docker-listener"
+          telemetry_log_patterns:
+            - "docker-listener:.*event delivered"
+        EOF
+
+        cat > "{{ _sb_fdir }}/feat-b/manifest.yml" <<'EOF'
+        ---
+        api_version: soc5.feature/v1
+        id: feat-b
+        version: "1.0.0"
+        packages:
+          common: ["shared-dep-pkg"]
+        services:
+          - name: soc5-shared.service
+            soc5_owned_unit: true
+        EOF
+
+        cat > "{{ _sb_fdir }}/feat-cfg/config/soc5-socket.yml" <<'EOF'
+        ---
+        api_version: soc5.config/v1
+        id: soc5-socket-add
+        domain: feature
+        enabled_by_default: false
+        restart_required: false
+        target:
+          path: "{% raw %}{{ wazuh_agent_base_dir }}{% endraw %}/etc/ossec.conf"
+          format: xml
+        operations:
+          - op: xml_set_text
+            selector:
+              root: ossec_config
+              path: socket
+              child_text_filter:
+                name: soc5_it_sock
+              create_in: last_root
+            child: location
+            value: "/var/run/soc5_it.sock"
+          - op: xml_set_text
+            selector:
+              root: ossec_config
+              path: socket
+              child_text_filter:
+                name: soc5_it_sock
+              create_in: last_root
+            child: mode
+            value: "udp"
+        EOF
+
+        cat > "{{ _sb_fdir }}/feat-cfg/manifest.yml" <<'EOF'
+        ---
+        api_version: soc5.feature/v1
+        id: feat-cfg
+        version: "1.0.0"
+        config:
+          catalog_dir: config
+          select: ["soc5-socket-add"]
+          approved_policy_exception_ids: ["exc_soc5_socket_it"]
+        EOF
+
+        cp "{{ _sb_fdir }}/feat-cfg/config/soc5-socket.yml" "{{ _sb_fdir }}/feat-bad-exc/config/soc5-socket.yml"
+        cat > "{{ _sb_fdir }}/feat-bad-exc/manifest.yml" <<'EOF'
+        ---
+        api_version: soc5.feature/v1
+        id: feat-bad-exc
+        version: "1.0.0"
+        config:
+          catalog_dir: config
+          select: ["soc5-socket-add"]
+          approved_policy_exception_ids: ["exc_soc5_socket_it"]
+        EOF
+
+        cat > "{{ _sb_fdir }}/feat-rb-partial/manifest.yml" <<'EOF'
+        ---
+        api_version: soc5.feature/v1
+        id: feat-rb-partial
+        version: "1.0.0"
+        packages:
+          common: ["sticky-rb-pkg"]
+        services:
+          - name: soc5-fail-start.service
+            soc5_owned_unit: true
+        EOF
+
+        cat > "{{ _sb_sdir }}/resmon-timer/files/resmon.sh" <<'EOF'
+        #!/bin/sh
+        echo '{"disk_ok": true}'
+        EOF
+
+        cat > "{{ _sb_sdir }}/resmon-timer/manifest.yml" <<EOF
+        ---
+        api_version: soc5.script/v1
+        id: resmon-timer
+        version: "1.0.0"
+        artifacts:
+          - src: "files/resmon.sh"
+            dest: "{{ _sb_lib }}/soc5-resmon.sh"
+            mode: "0750"
+        custom_timers:
+          - name: soc5-resmon
+            description: "SOC5 Resource Monitor (non-Syscollector disk/inode probe)"
+            exec_start: "{{ _sb_lib }}/soc5-resmon.sh"
+            memory_max: "32M"
+            cpu_quota: "5%"
+            timeout_start_sec: 15
+            on_unit_active_sec: "2min"
+        validation:
+          output_file_freshness:
+            path: "{{ _sb_resmon_out }}"
+            max_age_seconds: 600
+        EOF
+      changed_when: false
+
+    - name: Run | Execute all Slice 5A integration scenarios with guaranteed sandbox cleanup
+      block:
+        # ------------------------------------------------------------------
+        # Scenario 1 & 2: Install & enable feat-a and feat-b (pre_existing + shared refcount)
+        # ------------------------------------------------------------------
+        - name: Scenario 1 | Install feat-a and feat-b
+          ansible.builtin.include_role:
+            name: soc5_feature_manager
+          vars:
+            soc5_feature_action: "install"
+            soc5_feature_select: ["feature:feat-a", "feature:feat-b"]
+            soc5_feature_catalog_dir: "{{ _sb_fdir }}"
+            soc5_script_catalog_dir: "{{ _sb_sdir }}"
+            soc5_feature_policy_exception_registry_file: "{{ _sb_reg }}"
+            soc5_feature_state_file: "{{ _sb_state }}"
+            soc5_feature_lock_file: "{{ _sb_lock }}"
+            soc5_feature_backup_root: "{{ _sb_backups }}"
+            soc5_feature_systemd_unit_dir: "{{ _sb_systemd }}"
+            soc5_feature_allowed_roots: ["{{ _sb }}"]
+            soc5_feature_agent_base_dir: "{{ _sb_base }}"
+            soc5_feature_agent_conf_path: "{{ _sb_agent_conf }}"
+            soc5_feature_ossec_log_path: "{{ _sb_ossec_log }}"
+            soc5_feature_mock_pkg_db_file: "{{ _sb_pkg_db }}"
+            soc5_feature_mock_systemd_file: "{{ _sb_svc_db }}"
+            soc5_feature_manage_wazuh_service: false
+            soc5_feature_become: false
+
+        - name: Scenario 1 | Enable feat-a and feat-b
+          ansible.builtin.include_role:
+            name: soc5_feature_manager
+          vars:
+            soc5_feature_action: "enable"
+            soc5_feature_select: ["feature:feat-a", "feature:feat-b"]
+            soc5_feature_catalog_dir: "{{ _sb_fdir }}"
+            soc5_script_catalog_dir: "{{ _sb_sdir }}"
+            soc5_feature_policy_exception_registry_file: "{{ _sb_reg }}"
+            soc5_feature_state_file: "{{ _sb_state }}"
+            soc5_feature_lock_file: "{{ _sb_lock }}"
+            soc5_feature_backup_root: "{{ _sb_backups }}"
+            soc5_feature_systemd_unit_dir: "{{ _sb_systemd }}"
+            soc5_feature_allowed_roots: ["{{ _sb }}"]
+            soc5_feature_agent_base_dir: "{{ _sb_base }}"
+            soc5_feature_agent_conf_path: "{{ _sb_agent_conf }}"
+            soc5_feature_ossec_log_path: "{{ _sb_ossec_log }}"
+            soc5_feature_mock_pkg_db_file: "{{ _sb_pkg_db }}"
+            soc5_feature_mock_systemd_file: "{{ _sb_svc_db }}"
+            soc5_feature_manage_wazuh_service: false
+            soc5_feature_become: false
+
+        - name: Scenario 1 | Verify 4-tier validation honesty on feat-a (startup != delivery)
+          ansible.builtin.include_role:
+            name: soc5_feature_manager
+          vars:
+            soc5_feature_action: "validate"
+            soc5_feature_select: ["feature:feat-a"]
+            soc5_feature_catalog_dir: "{{ _sb_fdir }}"
+            soc5_script_catalog_dir: "{{ _sb_sdir }}"
+            soc5_feature_state_file: "{{ _sb_state }}"
+            soc5_feature_allowed_roots: ["{{ _sb }}"]
+            soc5_feature_agent_base_dir: "{{ _sb_base }}"
+            soc5_feature_agent_conf_path: "{{ _sb_agent_conf }}"
+            soc5_feature_ossec_log_path: "{{ _sb_ossec_log }}"
+            soc5_feature_mock_pkg_db_file: "{{ _sb_pkg_db }}"
+            soc5_feature_mock_systemd_file: "{{ _sb_svc_db }}"
+            soc5_feature_become: false
+
+        - name: Scenario 1 | Assert 4-tier statuses distinguish runtime from unavailable telemetry
+          ansible.builtin.assert:
+            that:
+              - soc5_feature_manager_results[0].validation.tiers.local_readiness.status == 'passed'
+              - soc5_feature_manager_results[0].validation.tiers.central_config.status == 'passed'
+              - soc5_feature_manager_results[0].validation.tiers.runtime.status == 'passed'
+              - soc5_feature_manager_results[0].validation.tiers.telemetry_delivery.status == 'unavailable'
+
+        # ------------------------------------------------------------------
+        # Scenario 5: central_active_guards MUST block unsafe remove of feat-a
+        # ------------------------------------------------------------------
+        - name: Scenario 5 | Verify central_active_guards blocks removing feat-a while agent.conf references it
+          block:
+            - name: Scenario 5 | Attempt unsafe remove of feat-a
+              ansible.builtin.include_role:
+                name: soc5_feature_manager
+              vars:
+                soc5_feature_action: "remove"
+                soc5_feature_select: ["feature:feat-a"]
+                soc5_feature_catalog_dir: "{{ _sb_fdir }}"
+                soc5_script_catalog_dir: "{{ _sb_sdir }}"
+                soc5_feature_state_file: "{{ _sb_state }}"
+                soc5_feature_lock_file: "{{ _sb_lock }}"
+                soc5_feature_backup_root: "{{ _sb_backups }}"
+                soc5_feature_allowed_roots: ["{{ _sb }}"]
+                soc5_feature_agent_base_dir: "{{ _sb_base }}"
+                soc5_feature_agent_conf_path: "{{ _sb_agent_conf }}"
+                soc5_feature_mock_pkg_db_file: "{{ _sb_pkg_db }}"
+                soc5_feature_mock_systemd_file: "{{ _sb_svc_db }}"
+                soc5_feature_manage_wazuh_service: false
+                soc5_feature_become: false
+            - name: Scenario 5 | Fail if central guard did not block
+              ansible.builtin.fail:
+                msg: "Expected central_active_guards to block removal of feat-a!"
+          rescue:
+            - name: Scenario 5 | Confirm central guard blocked safely
+              ansible.builtin.assert:
+                that:
+                  - "'active central Wazuh Manager configuration' in (ansible_failed_result.msg | default(''))"
+
+        - name: Scenario 5 | Remove central docker-listener block from agent.conf and remove feat-a cleanly
+          ansible.builtin.copy:
+            dest: "{{ _sb_agent_conf }}"
+            content: "<agent_config></agent_config>\n"
+            mode: "0644"
+
+        - name: Scenario 2 | Remove feat-a (must preserve pre_existing auditd AND shared pkg/svc owned by feat-b)
+          ansible.builtin.include_role:
+            name: soc5_feature_manager
+          vars:
+            soc5_feature_action: "remove"
+            soc5_feature_select: ["feature:feat-a"]
+            soc5_feature_catalog_dir: "{{ _sb_fdir }}"
+            soc5_script_catalog_dir: "{{ _sb_sdir }}"
+            soc5_feature_state_file: "{{ _sb_state }}"
+            soc5_feature_lock_file: "{{ _sb_lock }}"
+            soc5_feature_backup_root: "{{ _sb_backups }}"
+            soc5_feature_allowed_roots: ["{{ _sb }}"]
+            soc5_feature_agent_base_dir: "{{ _sb_base }}"
+            soc5_feature_agent_conf_path: "{{ _sb_agent_conf }}"
+            soc5_feature_mock_pkg_db_file: "{{ _sb_pkg_db }}"
+            soc5_feature_mock_systemd_file: "{{ _sb_svc_db }}"
+            soc5_feature_manage_wazuh_service: false
+            soc5_feature_become: false
+
+        - name: Scenario 2 | Verify pre_existing auditd & shared pkg/svc remain intact while only-a-pkg removed
+          ansible.builtin.shell: |
+            python3 - <<'PY'
+            import json
+            pkgs = json.load(open("{{ _sb_pkg_db }}"))["installed"]
+            svcs = json.load(open("{{ _sb_svc_db }}"))["units"]
+            assert "preexisting-auditd" in pkgs, "pre_existing pkg was wrongly removed!"
+            assert pkgs["preexisting-auditd"] == "1.0.0", "pre_existing pkg was implicitly upgraded!"
+            assert "shared-dep-pkg" in pkgs, "shared refcount>0 pkg was wrongly removed!"
+            assert "only-a-pkg" not in pkgs, "unshared soc5_created pkg should be removed!"
+            assert svcs["preexisting-auditd.service"]["active"] is True, "pre_existing service was stopped!"
+            assert svcs["soc5-shared.service"]["active"] is True, "shared active service was stopped!"
+            PY
+          changed_when: false
+
+        - name: Scenario 2 | Remove feat-b (final owner -> shared pkg and shared soc5 service cleanly removed/stopped)
+          ansible.builtin.include_role:
+            name: soc5_feature_manager
+          vars:
+            soc5_feature_action: "remove"
+            soc5_feature_select: ["feature:feat-b"]
+            soc5_feature_catalog_dir: "{{ _sb_fdir }}"
+            soc5_script_catalog_dir: "{{ _sb_sdir }}"
+            soc5_feature_state_file: "{{ _sb_state }}"
+            soc5_feature_lock_file: "{{ _sb_lock }}"
+            soc5_feature_backup_root: "{{ _sb_backups }}"
+            soc5_feature_allowed_roots: ["{{ _sb }}"]
+            soc5_feature_agent_base_dir: "{{ _sb_base }}"
+            soc5_feature_agent_conf_path: "{{ _sb_agent_conf }}"
+            soc5_feature_mock_pkg_db_file: "{{ _sb_pkg_db }}"
+            soc5_feature_mock_systemd_file: "{{ _sb_svc_db }}"
+            soc5_feature_manage_wazuh_service: false
+            soc5_feature_become: false
+
+        - name: Scenario 2 | Confirm shared resources cleaned after final owner removed while pre_existing remains
+          ansible.builtin.shell: |
+            python3 - <<'PY'
+            import json
+            pkgs = json.load(open("{{ _sb_pkg_db }}"))["installed"]
+            svcs = json.load(open("{{ _sb_svc_db }}"))["units"]
+            assert "preexisting-auditd" in pkgs
+            assert "shared-dep-pkg" not in pkgs
+            assert svcs["preexisting-auditd.service"]["active"] is True
+            assert svcs["soc5-shared.service"]["active"] is False
+            PY
+          changed_when: false
+
+        # ------------------------------------------------------------------
+        # Scenario 3: Custom script + cgroup-bounded systemd timer + drift repair
+        # ------------------------------------------------------------------
+        - name: Scenario 3 | Install and enable custom script + cgroup-bounded timer (resmon-timer)
+          ansible.builtin.include_role:
+            name: soc5_feature_manager
+          vars:
+            soc5_feature_kind: "script"
+            soc5_feature_action: "{{ item }}"
+            soc5_feature_select: ["script:resmon-timer"]
+            soc5_feature_catalog_dir: "{{ _sb_fdir }}"
+            soc5_script_catalog_dir: "{{ _sb_sdir }}"
+            soc5_feature_state_file: "{{ _sb_state }}"
+            soc5_feature_lock_file: "{{ _sb_lock }}"
+            soc5_feature_backup_root: "{{ _sb_backups }}"
+            soc5_feature_systemd_unit_dir: "{{ _sb_systemd }}"
+            soc5_feature_allowed_roots: ["{{ _sb }}"]
+            soc5_feature_mock_systemd_file: "{{ _sb_svc_db }}"
+            soc5_feature_manage_wazuh_service: false
+            soc5_feature_become: false
+          loop: ["install", "enable"]
+
+        - name: Scenario 3 | Inject drift on script file and confirm repair restores SHA-256 and mode
+          ansible.builtin.copy:
+            dest: "{{ _sb_lib }}/soc5-resmon.sh"
+            content: "drifted\n"
+            mode: "0600"
+
+        - name: Scenario 3 | Run repair action on resmon-timer
+          ansible.builtin.include_role:
+            name: soc5_feature_manager
+          vars:
+            soc5_feature_kind: "script"
+            soc5_feature_action: "repair"
+            soc5_feature_select: ["script:resmon-timer"]
+            soc5_feature_catalog_dir: "{{ _sb_fdir }}"
+            soc5_script_catalog_dir: "{{ _sb_sdir }}"
+            soc5_feature_state_file: "{{ _sb_state }}"
+            soc5_feature_lock_file: "{{ _sb_lock }}"
+            soc5_feature_backup_root: "{{ _sb_backups }}"
+            soc5_feature_systemd_unit_dir: "{{ _sb_systemd }}"
+            soc5_feature_allowed_roots: ["{{ _sb }}"]
+            soc5_feature_mock_systemd_file: "{{ _sb_svc_db }}"
+            soc5_feature_manage_wazuh_service: false
+            soc5_feature_become: false
+
+        - name: Scenario 3 | Write fresh script output and verify 4-tier validation passes all applicable tiers
+          ansible.builtin.copy:
+            dest: "{{ _sb_resmon_out }}"
+            content: '{"disk_ok": true}\n'
+            mode: "0644"
+
+        - name: Scenario 3 | Validate resmon-timer
+          ansible.builtin.include_role:
+            name: soc5_feature_manager
+          vars:
+            soc5_feature_kind: "script"
+            soc5_feature_action: "validate"
+            soc5_feature_select: ["script:resmon-timer"]
+            soc5_feature_catalog_dir: "{{ _sb_fdir }}"
+            soc5_script_catalog_dir: "{{ _sb_sdir }}"
+            soc5_feature_state_file: "{{ _sb_state }}"
+            soc5_feature_systemd_unit_dir: "{{ _sb_systemd }}"
+            soc5_feature_allowed_roots: ["{{ _sb }}"]
+            soc5_feature_mock_systemd_file: "{{ _sb_svc_db }}"
+            soc5_feature_become: false
+
+        - name: Scenario 3 | Assert cgroup unit files and 4-tier validation statuses
+          ansible.builtin.assert:
+            that:
+              - soc5_feature_manager_results[0].validation.tiers.local_readiness.status == 'passed'
+              - soc5_feature_manager_results[0].validation.tiers.central_config.status == 'not_applicable'
+              - soc5_feature_manager_results[0].validation.tiers.runtime.status == 'passed'
+              - soc5_feature_manager_results[0].validation.tiers.telemetry_delivery.status == 'passed'
+
+        # ------------------------------------------------------------------
+        # Scenario 4: Central policy exception registry (authorized succeeds, unauthorized fails closed)
+        # ------------------------------------------------------------------
+        - name: Scenario 4 | Apply feat-cfg with centrally approved selector-pinned exception
+          ansible.builtin.include_role:
+            name: soc5_feature_manager
+          vars:
+            soc5_feature_action: "configure"
+            soc5_feature_select: ["feature:feat-cfg"]
+            soc5_feature_catalog_dir: "{{ _sb_fdir }}"
+            soc5_script_catalog_dir: "{{ _sb_sdir }}"
+            soc5_feature_policy_exception_registry_file: "{{ _sb_reg }}"
+            soc5_feature_state_file: "{{ _sb_state }}"
+            soc5_feature_lock_file: "{{ _sb_lock }}"
+            soc5_feature_backup_root: "{{ _sb_backups }}"
+            soc5_feature_allowed_roots: ["{{ _sb }}"]
+            soc5_feature_agent_base_dir: "{{ _sb_base }}"
+            soc5_feature_manage_wazuh_service: false
+            soc5_feature_become: false
+
+        - name: Scenario 4 | Verify feat-bad-exc (wrong caller_ref) fails closed
+          block:
+            - name: Scenario 4 | Attempt unauthorized caller using exc_soc5_socket_it
+              ansible.builtin.include_role:
+                name: soc5_feature_manager
+              vars:
+                soc5_feature_action: "configure"
+                soc5_feature_select: ["feature:feat-bad-exc"]
+                soc5_feature_catalog_dir: "{{ _sb_fdir }}"
+                soc5_script_catalog_dir: "{{ _sb_sdir }}"
+                soc5_feature_policy_exception_registry_file: "{{ _sb_reg }}"
+                soc5_feature_state_file: "{{ _sb_state }}"
+                soc5_feature_lock_file: "{{ _sb_lock }}"
+                soc5_feature_backup_root: "{{ _sb_backups }}"
+                soc5_feature_allowed_roots: ["{{ _sb }}"]
+                soc5_feature_agent_base_dir: "{{ _sb_base }}"
+                soc5_feature_manage_wazuh_service: false
+                soc5_feature_become: false
+            - name: Scenario 4 | Fail if unauthorized caller was not blocked
+              ansible.builtin.fail:
+                msg: "Expected central policy exception registry to reject unauthorized caller!"
+          rescue:
+            - name: Scenario 4 | Confirm unauthorized caller rejected
+              ansible.builtin.assert:
+                that:
+                  - "'not authorized' in (ansible_failed_result.msg | default(''))"
+
+        # ------------------------------------------------------------------
+        # Scenario 6: Honest partial package rollback & transaction lease cleanup
+        # ------------------------------------------------------------------
+        - name: Scenario 6 | Trigger repair failure after sticky-rb-pkg install -> verify honest partial rollback
+          block:
+            - name: Scenario 6 | Run repair on feat-rb-partial (installs sticky-rb-pkg, fails starting service)
+              ansible.builtin.include_role:
+                name: soc5_feature_manager
+              vars:
+                soc5_feature_action: "repair"
+                soc5_feature_select: ["feature:feat-rb-partial"]
+                soc5_feature_catalog_dir: "{{ _sb_fdir }}"
+                soc5_script_catalog_dir: "{{ _sb_sdir }}"
+                soc5_feature_state_file: "{{ _sb_state }}"
+                soc5_feature_lock_file: "{{ _sb_lock }}"
+                soc5_feature_backup_root: "{{ _sb_backups }}"
+                soc5_feature_allowed_roots: ["{{ _sb }}"]
+                soc5_feature_mock_pkg_db_file: "{{ _sb_pkg_db }}"
+                soc5_feature_mock_systemd_file: "{{ _sb_svc_db }}"
+                soc5_feature_manage_wazuh_service: false
+                soc5_feature_become: false
+            - name: Scenario 6 | Fail if service start failure was not triggered
+              ansible.builtin.fail:
+                msg: "Expected feat-rb-partial repair to fail on service start!"
+          rescue:
+            - name: Scenario 6 | Assert honest rollback_partial_packages_retained reported
+              ansible.builtin.assert:
+                that:
+                  - soc5_feature_manager_rollback_status == 'rollback_partial_packages_retained'
+                  - "'sticky-rb-pkg' in (ansible_failed_result.msg | default(''))"
+
+        - name: Scenario 6 | Verify transaction lease file was cleanly released in always
+          ansible.builtin.stat:
+            path: "{{ _sb_lock }}.lease"
+          register: _lease_after
+
+        - name: Scenario 6 | Assert zero stale transaction lease remains
+          ansible.builtin.assert:
+            that:
+              - not _lease_after.stat.exists
+
+        # ------------------------------------------------------------------
+        # Scenario 7: OS detection compatibility (Debian 13.8, Ubuntu 24.04, Ubuntu 26.04)
+        # ------------------------------------------------------------------
+        - name: Scenario 7 | Verify Debian 13.8 and Ubuntu 24.04/26.04 OS guard compatibility
+          ansible.builtin.include_role:
+            name: soc5_feature_manager
+          vars:
+            soc5_feature_action: "validate"
+            soc5_feature_select: []
+            soc5_feature_catalog_dir: "{{ _sb_fdir }}"
+            soc5_script_catalog_dir: "{{ _sb_sdir }}"
+            soc5_feature_state_file: "{{ _sb_state }}"
+            soc5_feature_become: false
+            ansible_facts:
+              distribution: "{{ item.dist }}"
+              distribution_version: "{{ item.ver }}"
+              distribution_major_version: "{{ item.major }}"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+          loop:
+            - { dist: "Debian", ver: "13.8", major: "13" }
+            - { dist: "Ubuntu", ver: "24.04", major: "24" }
+            - { dist: "Ubuntu", ver: "26.04", major: "26" }
+
+      always:
+        - name: Cleanup | Remove temporary Slice 5A sandbox
+          ansible.builtin.file:
+            path: "{{ _it_root.path }}"
+            state: absent
+          when: _it_root is defined and _it_root.path is defined

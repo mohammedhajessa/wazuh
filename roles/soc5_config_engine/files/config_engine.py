@@ -586,6 +586,20 @@ def select_xml_nodes(xml_text: str, selector: dict) -> list[XmlSpanNode]:
     if attr_filter:
         nodes = [n for n in nodes if match_attr_filter(n, attr_filter)]
 
+    child_text_filter = selector.get("child_text_filter")
+    if isinstance(child_text_filter, dict) and child_text_filter:
+        filtered: list[XmlSpanNode] = []
+        for n in nodes:
+            ok = True
+            for c_tag, expected in child_text_filter.items():
+                kids = n.find_children(str(c_tag))
+                if not any(strip_xml_comments(k.text_slice(xml_text)).strip() == str(expected) for k in kids):
+                    ok = False
+                    break
+            if ok:
+                filtered.append(n)
+        nodes = filtered
+
     match_policy = str(selector.get("match_policy") or "last").strip().lower()
     if not nodes:
         return []
@@ -659,10 +673,18 @@ def ensure_selector_targets(xml_text: str, selector: dict) -> tuple[str, list[Xm
 
         for idx in range(existing_prefix_len, len(segments)):
             seg = segments[idx]
+            is_leaf = idx == len(segments) - 1
+            leaf_attrs = format_attrs(selector.get("attr_filter") or {}) if is_leaf else ""
+            leaf_children_lines: list[str] = []
+            if is_leaf and isinstance(selector.get("child_text_filter"), dict):
+                for ck, cv in selector["child_text_filter"].items():
+                    leaf_children_lines.append(f"  <{ck}>{xml_escape(str(cv))}</{ck}>")
+            snippet = [f"<{seg}{leaf_attrs}>"] + leaf_children_lines + [f"</{seg}>"]
+
             if idx == 0:
                 parent_roots = [n for n in scan_xml_spans(cur_text) if n.tag == root_tag]
                 parent = parent_roots[-1]
-                cur_text = insert_child_snippet(cur_text, parent, [f"<{seg}>", f"</{seg}>"], blank_before=True)
+                cur_text = insert_child_snippet(cur_text, parent, snippet, blank_before=True)
             else:
                 parent_sel = {
                     "root": root_tag,
@@ -676,7 +698,7 @@ def ensure_selector_targets(xml_text: str, selector: dict) -> tuple[str, list[Xm
                 parents = select_xml_nodes(cur_text, parent_sel)
                 if not parents:
                     raise ValueError(f"Parent path '{parent_sel['path']}' not found while creating '{raw_path}'.")
-                cur_text = insert_child_snippet(cur_text, parents[-1], [f"<{seg}>", f"</{seg}>"], blank_before=False)
+                cur_text = insert_child_snippet(cur_text, parents[-1], snippet, blank_before=False)
     else:
         raise ValueError(f"Invalid selector.create_in '{create_in}' (expected none|last_root|parent).")
 
@@ -1228,6 +1250,80 @@ def match_policy_rule(canonical_path: str, rules: list[dict]) -> dict | None:
     return None
 
 
+IMMUTABLE_FORBIDDEN_SECTIONS = frozenset(
+    {
+        "syscheck",
+        "sca",
+        "rootcheck",
+        "anti_tampering",
+        "agent-info",
+        "client",
+        "client_buffer",
+    }
+)
+
+
+def _op_matches_scoped_exception(full_p: str, selector: dict, exc: dict) -> bool:
+    """Return True only when operation path & selector satisfy a centrally approved scoped exception."""
+    exc_path = str(exc.get("path") or "").strip().strip("/")
+    if not exc_path:
+        return False
+    if not (full_p == exc_path or full_p.startswith(exc_path + "/")):
+        return False
+
+    segs = [s for s in full_p.split("/") if s]
+    if len(segs) >= 2 and segs[1] in IMMUTABLE_FORBIDDEN_SECTIONS:
+        return False
+
+    req_attrs = exc.get("required_selector_attrs") or {}
+    if req_attrs:
+        sel_attrs = selector.get("attr_filter") or {}
+        for k, expected in req_attrs.items():
+            if str(sel_attrs.get(str(k), "")) != str(expected):
+                return False
+
+    req_has_child = str(exc.get("required_selector_has_child") or "").strip()
+    if req_has_child and str(selector.get("has_child") or "").strip() != req_has_child:
+        return False
+
+    req_child_prefix = exc.get("required_child_text_prefix") or {}
+    if req_child_prefix:
+        sel_child_text = selector.get("child_text_filter") or {}
+        for c_tag, prefix in req_child_prefix.items():
+            val = str(sel_child_text.get(str(c_tag)) or "")
+            if not val or not val.startswith(str(prefix)):
+                return False
+
+    return True
+
+
+def _element_matches_scoped_exception(section_el: ET.Element, exc: dict) -> bool:
+    """Return True if an XML top-level section element matches a centrally approved scoped exception."""
+    exc_path = str(exc.get("path") or "").strip().strip("/")
+    segs = [s for s in exc_path.split("/") if s]
+    if len(segs) < 2 or segs[1] != section_el.tag:
+        return False
+    if section_el.tag in IMMUTABLE_FORBIDDEN_SECTIONS:
+        return False
+
+    req_attrs = exc.get("required_selector_attrs") or {}
+    for k, expected in req_attrs.items():
+        if section_el.attrib.get(str(k)) != str(expected):
+            return False
+
+    req_has_child = str(exc.get("required_selector_has_child") or "").strip()
+    if req_has_child and section_el.find(req_has_child) is None:
+        return False
+
+    req_child_prefix = exc.get("required_child_text_prefix") or {}
+    for c_tag, prefix in req_child_prefix.items():
+        kids = section_el.findall(str(c_tag))
+        if not any((k.text or "").strip().startswith(str(prefix)) for k in kids):
+            return False
+
+    return True
+
+
 def validate_xml_operation_against_policy(unit: dict, xml_policy: dict | None) -> None:
     if not xml_policy:
         return
@@ -1237,6 +1333,7 @@ def validate_xml_operation_against_policy(unit: dict, xml_policy: dict | None) -
     protected_children = {
         str(s).strip() for s in (xml_policy.get("protected_agent_children") or []) if str(s).strip()
     }
+    scoped_exceptions = list(xml_policy.get("approved_scoped_exceptions") or [])
 
     for op in unit.get("operations") or []:
         sel = op.get("selector") or {}
@@ -1256,15 +1353,23 @@ def validate_xml_operation_against_policy(unit: dict, xml_policy: dict | None) -
 
         for full_p in target_paths:
             segs = [s for s in full_p.split("/") if s]
-            if len(segs) >= 2 and segs[1] in forbidden_sections:
+            # Immutable Manager-owned sections and protected <agent> children can NEVER be bypassed
+            if len(segs) >= 2 and segs[1] in IMMUTABLE_FORBIDDEN_SECTIONS:
                 raise ValueError(
-                    f"Ownership policy violation in unit '{uid}': section '<{segs[1]}>' is forbidden/Manager-owned."
+                    f"Ownership policy violation in unit '{uid}': section '<{segs[1]}>' is immutably forbidden/Manager-owned."
                 )
             if len(segs) >= 3 and segs[1] == "agent" and segs[2] in protected_children:
                 raise ValueError(
                     f"Ownership policy violation in unit '{uid}': '<agent><{segs[2]}>' is protected."
                 )
-            if allowed_paths:
+
+            matched_exception = any(_op_matches_scoped_exception(full_p, sel, exc) for exc in scoped_exceptions)
+
+            if len(segs) >= 2 and segs[1] in forbidden_sections and not matched_exception:
+                raise ValueError(
+                    f"Ownership policy violation in unit '{uid}': section '<{segs[1]}>' is forbidden/Manager-owned."
+                )
+            if allowed_paths and not matched_exception:
                 permitted = any(
                     full_p == ap or full_p.startswith(ap + "/")
                     for ap in allowed_paths
@@ -1282,10 +1387,15 @@ def extract_protected_xml_fingerprint(xml_text: str, xml_policy: dict | None) ->
     protected_agent = {
         str(s).strip() for s in (xml_policy.get("protected_agent_children") or []) if str(s).strip()
     }
+    scoped_exceptions = list(xml_policy.get("approved_scoped_exceptions") or [])
     sig: list[str] = []
     for blk in parse_xml_roots(xml_text):
         for child in blk:
             if child.tag in forbidden:
+                if child.tag not in IMMUTABLE_FORBIDDEN_SECTIONS and any(
+                    _element_matches_scoped_exception(child, exc) for exc in scoped_exceptions
+                ):
+                    continue
                 sig.append(f"section:{child.tag}:{ET.tostring(child, encoding='unicode').strip()}")
         for agent in blk.iter("agent"):
             for prot in sorted(protected_agent):
