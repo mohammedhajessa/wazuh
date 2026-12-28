@@ -1,161 +1,177 @@
-# SOC5-ANSIBLE — Wazuh 5.0.0 Endpoint Lifecycle Management
+# SOC5-ANSIBLE — Wazuh 5.0.0 Endpoint Lifecycle Automation
 
-Focused, single-tree Ansible automation for installing, enrolling, locally configuring, validating, and maintaining **Wazuh 5.0.0** agents — plus independent external tools and custom scripts as needed — across offline Linux endpoints:
-
-- **Servers:** Ubuntu Server 24.04 LTS & 26.04 LTS (Staging and Production)
-- **Workstations:** Debian 13 (600+ desktops/laptops)
-- **Package infrastructure:** Official unmodified Wazuh DEB transferred from Ansible Controller + existing endpoint APT repositories (never modified by Ansible)
-- **Authentication:** Isolated SSH certificate authentication (temporary Lab CA now, enterprise IAM SSH CA later — zero role/playbook changes required)
+Focused, single-tree Ansible automation for installing, enrolling, locally configuring, validating, and maintaining **Wazuh 5.0.0** agents — plus independent external security tools and custom scripts — across offline Linux server and workstation fleets.
 
 ---
 
-## Implementation Status
+## 1. Overview, Problem Statement & Objectives
 
-| Component | Status | Notes |
-| :--- | :---: | :--- |
-| `ansible.cfg`, `.gitignore`, `requirements.yml` | **Verified** | Hardened defaults, `host_key_checking = True`, zero external collection requirements |
-| `inventory/` (`hosts.yml`, disjoint `group_vars/`) | **Verified** | Single multi-dimensional inventory (`servers`/`workstations`, `ubuntu24`/`26`/`debian13`, `staging`/`production`/`pilot`) |
-| `inventory/group_vars/all/authentication.yml` | **Verified** | Isolated SSH cert auth using existing endpoint account (`test` in lab); ready for IAM swap |
-| `scripts/verify-lab-access.sh` | **Verified** | Proves certificate-specific SSH auth (client debug + server sshd log), Python 3, `sudo`, and Ansible ping |
-| `roles/precheck/` & `playbooks/precheck.yml` | **Verified** | Read-only, `--check`-safe precheck covering OS/arch (Debian 13.x major-version match, exact Ubuntu 24.04/26.04), Python, sudo, tools, disk, existing APT sources, 4-file Wazuh identity state, and optional Manager `1517/TCP` |
-| `docs/CONFIGURATION-OWNERSHIP.md` | **Verified** | Wazuh 5.0.0 Manager vs. Ansible ownership matrix, documented (unimplemented) local-config gaps, and planned external tools roadmap |
-| `playbooks/install.yml` (`wazuh_install`, `wazuh_enrollment`) | **Verified** | Offline DEB transfer + official `v5.0.0` `_gpgbuilder` signature verifier + token-driven `--token-file` enrollment (token = single source of truth); verified on Ubuntu 24.04, Ubuntu 26.04, and Debian 13.x |
-| `playbooks/validate.yml` (`wazuh_validation`) | **Verified** | Strictly read-only 5-layer validation (package, identity, service/daemons, config/drift, 4-stage telemetry with bounded daily rotated `.log.gz` recovery) distinguishing `passed`, `failed`, `disabled`, `not_applicable`, and `unavailable` |
-| `configurations/`, `roles/soc5_config_engine/` & `playbooks/configure.yml` (`wazuh_local_config`) | **Verified** | Scoped endpoint-local Wazuh configuration catalog (`soc5.config/v1` + `wazuh-5.0-guardrails.yml`) with independent unit selection (`soc5_config_select`), isolated mount-namespace `wazuh-modulesd -t` + 4 `-c` daemon staged validation, full-lifecycle transaction leases, Core Validation (Layers 1–4), and verified rollback. Accepted on Ubuntu 24.04, Ubuntu 26.04, and Debian 13.8 (commit `0368075`). APT protection remains `unmanaged` by default; rollback recovery is verified in **simulated** tests only; **WPK+APT compatibility testing remains outstanding** (`docs/DECLARATIVE-CONFIG-ENGINE.md`) |
-| `tests/` (`test_*.py`, `tests/integration/`) | **Verified** | 48 Python unit tests (`test_native_config_step3.py`, `test_native_config_step2.py`, `test_native_config_pilot.py`, `test_os_detection.py`, `test_wazuh_validation.py`, `test_config_engine.py`, `test_wazuh_local_config.py`) + 6 real Ansible integration suites covering Slices 1–4 & Native XML/CONF Steps 1–3 |
-| `playbooks/tools.yml` & `playbooks/scripts.yml` | Planned | Small, independent native Ansible roles (`apt`, `copy`, `template`, `systemd`) implemented only when required: Auditd, Docker Listener prereqs, YARA, ClamAV, **Rustinel** (preserving official Wazuh Sigma & CTI/IOC detection), and custom scripts/systemd timers. Never auto-removes shared packages or stops externally managed services |
-| `playbooks/site.yml` | Planned | Thin orchestration playbook composing the core lifecycle playbooks |
+Deploying and maintaining Wazuh 5.0.0 agents across hundreds of heterogeneous Linux endpoints manually is slow, error-prone, and difficult to keep consistent. At the same time, Wazuh Manager already provides native centralized policy management (`agent.conf`) and native agent upgrades (WPK).
+
+**SOC5-ANSIBLE** solves the endpoint-side lifecycle problem **without duplicating Wazuh Manager**:
+
+- Automate the official manual installation and token-driven enrollment of unmodified Wazuh 5.0.0 DEB packages on offline endpoints.
+- Manage **only** endpoint-local configurations that Wazuh Manager cannot manage centrally, authored in their native formats (XML and `KEY=VALUE`), with strict ownership boundaries, security locks, isolated staged validation, backups, and rollback.
+- Verify endpoint health and telemetry honestly through strictly read-only 5-layer validation.
+- Support future independent deployment and updates of external security tools (e.g., Auditd, Docker Listener prerequisites, YARA, ClamAV, Rustinel) and custom scripts using native Ansible roles.
+- Target individual hosts, inventory groups, or the entire fleet safely with idempotent, batched execution.
 
 ---
 
-## Playbook Layout & Independent Component Targeting
+## 2. Supported Platforms & Versions
+
+| Item | Supported Target |
+| :--- | :--- |
+| **Wazuh Agent Version** | Official unmodified **Wazuh 5.0.0 GA** (`wazuh-agent_5.0.0-1_<arch>.deb`) |
+| **Server Operating Systems** | **Ubuntu Server 24.04 LTS** and **Ubuntu Server 26.04 LTS** (Staging & Production) |
+| **End-User Operating System** | **Debian 13.x** (Trixie; matched by major version `13` across point releases; 600+ devices) |
+| **Architectures** | `x86_64` (`amd64`), `aarch64` (`arm64`) |
+| **Endpoint Internet Access** | **Not required** (Controller transfers official Wazuh DEB; endpoints use existing internal APT/Nexus repositories) |
+| **Endpoint Python Runtime** | Python >= 3.9 (stdlib-only endpoint helpers) |
+
+---
+
+## 3. System Responsibilities
+
+| System | Responsibilities | Out of Scope |
+| :--- | :--- | :--- |
+| **Ansible Controller** | Transfers verified official Wazuh DEB packages; runs read-only prechecks, enrollment, scoped local configuration, 5-layer validation, and (planned) independent external tool/script roles. Compiles native XML/CONF plans before endpoint execution. | Managing Wazuh Manager/Indexer/Dashboard, central `agent.conf`, or APT repository infrastructure. |
+| **Wazuh Manager** | Owns centralized monitoring policies (`agent.conf` for FIM, SCA, Syscollector, Rootcheck, central Logcollector, `<agent><batch>`, `<agent-info>`, `<anti_tampering>`), post-enrollment agent groups, CA sync, and native agent version upgrades via **WPK**. | Endpoint OS preparation, local-only `ossec.conf` sections (`<active-response>`, `<agent-upgrade>`, `<logging>`, `<labels>`), `local_internal_options.conf`, and external OS packages/binaries. |
+| **Wazuh Agent** | Runs on endpoints under `/var/ossec/`, enforces local + merged central policies, maintains its 4-file enrollment identity, and streams telemetry to Wazuh Manager over `1517/TCP`. | — |
+| **IAM / SSH CA** | Issues short-lived SSH user certificates for existing endpoint accounts (temporary Lab CA during lab validation; enterprise IAM SSH CA in production). Host key verification remains independently enforced. | Creating OS users or relaxing `sshd_config`. |
+| **Internal Package Repository (APT / Nexus)** | Serves OS packages and external tool dependencies offline via each endpoint's existing APT configuration. | Modified or managed by Ansible (repository configuration on endpoints stays untouched). |
+
+---
+
+## 4. Current vs. Intended Final Architecture
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full Mermaid diagrams and design rationale, and [docs/PROJECT-ROADMAP.md](docs/PROJECT-ROADMAP.md) for slice-by-slice status.
+
+- **Implemented & Live-Verified Today (Slices 1–4):**
+  - **Slice 1:** Isolated SSH certificate authentication verification (`scripts/verify-lab-access.sh`) and read-only endpoint precheck (`playbooks/precheck.yml`).
+  - **Slice 2:** Offline Controller DEB transfer + official `_gpgbuilder` signature verification + token-driven enrollment (`playbooks/install.yml`).
+  - **Slice 3:** Strictly read-only 5-layer validation with daily rotated `.log.gz` telemetry recovery (`playbooks/validate.yml`).
+  - **Slice 4:** Scoped native XML/CONF local configuration management (`playbooks/configure.yml`) via `roles/soc5_config_engine/` and `roles/wazuh_local_config/` — covering all 6 singleton native components (`active-response`, `agent-upgrade`, `internal-options`, `logging`, `labels`, `agent-local-flags`) and multi-instance managed XML blocks (`localfile/<name>`, `wodle/<name>`, `socket/<name>`), with 5-tier precedence, additive inventory selection, isolated mount-namespace `wazuh-modulesd -t` validation, full-lifecycle transaction leases, Core Validation (Layers 1–4), and verified rollback.
+- **Planned Next (Slice 5 — Not Yet Implemented):**
+  - Independent native Ansible roles for external security tools (`playbooks/tools.yml`: `tool_auditd`, `tool_docker_dependencies`, `tool_yara`, `tool_clamav`, and **`tool_rustinel`** alongside official Wazuh Sigma and CTI/IOC detection).
+  - Independent native Ansible roles for custom scripts/timers (`playbooks/scripts.yml`), local SCA policy files (`playbooks/local_sca.yml`), and custom Active Response binaries (`playbooks/active_response_bin.yml`).
+  - Thin end-to-end orchestration playbook (`playbooks/site.yml`).
+
+---
+
+## 5. Endpoint Lifecycle
+
+1. **Access & Precheck (`playbooks/precheck.yml`):** Verify SSH certificate authentication, supported OS/arch, Python >= 3.9, `sudo`, disk space, existing APT sources, and 4-file Wazuh identity classification (`not_installed`, `installed_not_enrolled`, `enrolled_complete`, or fail-closed `inconsistent_identity`).
+2. **Install (`playbooks/install.yml --tags precheck,install`):** Transfer official unmodified Wazuh 5.0.0 DEB from Controller, verify SHA-256 and embedded `_gpgbuilder` signature against the pinned Wazuh GPG fingerprint, and install via local APT (no Manager address or enrollment token required).
+3. **Enroll (`playbooks/install.yml --tags precheck,enroll`):** Extract Manager endpoint/port/prefix from the Wazuh 5.0.0 enrollment token via `wazuh-agent-auth --show-token`, verify TCP reachability, enroll via `0600` `--token-file` (shredded in `always:`), and confirm `connected` status.
+4. **Local Configuration (`playbooks/configure.yml`):** Apply approved endpoint-local XML/CONF settings and optional multi-instance `<localfile>`/`<wodle>`/`<socket>` managed blocks under an exclusive transaction lease with isolated staged validation, conditional restart, Core Validation (Layers 1–4), and verified rollback on failure.
+5. **Validation (`playbooks/validate.yml`):** Run read-only 5-layer verification (package, identity, service/daemons, config/drift, 4-stage telemetry) independently or after any lifecycle change.
+6. **External Tools, Custom Scripts & Ongoing Operations *(Planned in Slice 5)*:** Deploy and independently update external tools/scripts without reinstalling Wazuh or touching unrelated settings; Wazuh Manager continues owning central `agent.conf` policies and WPK agent upgrades.
+
+---
+
+## 6. Repository Structure
 
 ```text
-playbooks/
-├── precheck.yml      # [VERIFIED] Read-only endpoint & identity precheck
-├── install.yml       # [VERIFIED] Offline verified DEB install + token-driven enrollment
-├── configure.yml     # [VERIFIED] Endpoint-local Wazuh configuration lifecycle (WPK+APT compat pending)
-├── validate.yml      # [VERIFIED] Read-only 5-layer post-change & drift validation
-├── tools.yml         # [PLANNED] Independent native Ansible external tool roles (incl. Rustinel)
-├── scripts.yml       # [PLANNED] Independent native Ansible custom scripts & systemd timers
-└── site.yml          # [PLANNED] End-to-end core orchestration
+wazuh/
+├── AGENTS.md                        # Persistent developer & AI coding assistant contract
+├── README.md                        # Project overview & documentation hub (this file)
+├── ansible.cfg                      # Hardened Ansible defaults (host_key_checking=True)
+├── requirements.yml                 # Optional collection metadata (zero required external collections)
+├── inventory/
+│   ├── hosts.yml                    # Fleet inventory (NEVER overwrite local controller edits)
+│   ├── group_vars/all/              # Shared defaults, isolated SSH auth, Wazuh 5.0 metadata
+│   ├── group_vars/*.yml             # Disjoint OS, class (servers/workstations), and env vars
+│   └── host_vars/                   # Per-host overrides
+├── configurations/
+│   ├── common/                      # Default native XML/CONF files (active-response, agent-upgrade,
+│   │                                # internal-options, logging, labels, agent-local-flags)
+│   ├── ubuntu24/                    # OS-specific native overrides (e.g., logging.xml)
+│   ├── policy/wazuh-5.0-guardrails.yml  # Ownership allowlist, forbidden sections, security locks
+│   └── {ubuntu26,debian13,groups,hosts}/ # Optional tier override directories (created as needed)
+├── packages/wazuh/5.0.0/            # Controller-side staging for official DEB & GPG-KEY-WAZUH (gitignored)
+├── playbooks/
+│   ├── precheck.yml                 # [VERIFIED] Read-only endpoint & identity precheck
+│   ├── install.yml                  # [VERIFIED] Offline verified DEB install + token-driven enrollment
+│   ├── configure.yml                # [VERIFIED] Scoped native local configuration lifecycle
+│   └── validate.yml                 # [VERIFIED] Strictly read-only 5-layer validation
+├── roles/
+│   ├── precheck/                    # OS, runtime, disk, APT & 4-file identity precheck
+│   ├── wazuh_install/               # Controller DEB transfer, _gpgbuilder signature verify & install
+│   ├── wazuh_enrollment/            # Token-driven enrollment & connection verification
+│   ├── wazuh_validation/            # Read-only 5-layer validator (with rotated .log.gz recovery)
+│   ├── soc5_config_engine/          # Generic XML/KV compiler + locked transactional endpoint engine
+│   └── wazuh_local_config/          # Thin Wazuh 5.0 coordinator (staged validation, WPK migration, APT pin, rollback)
+├── scripts/
+│   └── verify-lab-access.sh         # Certificate-only SSH auth, sshd CA log, Python, sudo & Ansible check
+├── tests/
+│   ├── test_*.py                    # 48 Python unit tests (Slices 1-4 & Native Steps 1-3)
+│   └── integration/                 # 6 real Ansible integration suites against mocked Wazuh 5.0 fixtures
+└── docs/
+    ├── ARCHITECTURE.md              # System architecture, Mermaid diagrams & design decisions
+    ├── CONFIGURATION-OWNERSHIP.md   # Wazuh Manager vs. Ansible ownership matrix & banned 4.x options
+    ├── DECLARATIVE-CONFIG-ENGINE.md # Engine internals, native XML/CONF adapters & safety guarantees
+    ├── PROJECT-ROADMAP.md           # Slice 1-5 status, completed/pending/deferred items & open decisions
+    ├── OPERATIONS.md                # Operator runbook, targeting, rollback & troubleshooting
+    └── TESTING.md                   # Automated test suites vs. live lab verification procedures
 ```
 
-> **Tagging Discipline (Ansible OR Semantics):** Never combine component and operation tags such as `--tags rustinel,update` for exclusive actions — Ansible evaluates comma-separated tags with **OR** logic, which would trigger `update` tasks across other components. Future tool/script roles must use **component-specific operation tags** (e.g., `--tags rustinel_install`, `--tags rustinel_configure`, `--tags rustinel_update`) or dedicated component playbooks.
-
-> **Archive Note:** Earlier Slice 5B work was archived before returning to minimal Ansible scope at Git tag `archive/slice-5b-fim-docker-prereqs`.
+> **Archive Note:** Earlier Slice 5B manifests (FIM eBPF/Audit Who-data & Docker Listener) were archived prior to returning to minimal Ansible scope at Git tag `archive/slice-5b-fim-docker-prereqs`.
 
 ---
 
-## Quickstart on Lab Controller (`fleet`)
+## 7. Quickstart & Practical Usage Examples
 
-### 1. Lab Access Verification (SSH Certificate + Sudo + Ansible Ping)
-Run from the repository root (`wazuh/`) on `fleet` (point `SOC5_SSH_KEY` / `SOC5_SSH_CERT` at your external lab key & certificate; pass `1` as the second argument if `sudo` requires a password, `0` if passwordless in lab):
+### Controller Prerequisites
+- Linux Ansible Controller with `ansible-core`, Python >= 3.9 (`PyYAML`, `Jinja2`), OpenSSH client, and `git`.
+- SSH user certificate & private key stored **outside** this repository (configured via `SOC5_SSH_*` env vars or `inventory/group_vars/all/authentication.yml`).
+- Official unmodified Wazuh 5.0.0 DEB and `GPG-KEY-WAZUH` staged under `packages/wazuh/5.0.0/` (see [packages/wazuh/5.0.0/README.md](packages/wazuh/5.0.0/README.md)).
+
+### Common Commands
 
 ```bash
+# 1. Verify certificate-only SSH auth, Python, sudo, and Ansible connectivity
 export SOC5_SSH_USER=test
-export SOC5_SSH_KEY=/root/.ssh/soc5/identity
-export SOC5_SSH_CERT=/root/.ssh/soc5/identity-cert.pub
+export SOC5_SSH_KEY=/path/to/ssh_key
+export SOC5_SSH_CERT=/path/to/ssh_key-cert.pub
+./scripts/verify-lab-access.sh <host> 0
 
-./scripts/verify-lab-access.sh lab-ubuntu26-01 0
-```
+# 2. Read-only endpoint precheck
+ansible-playbook playbooks/precheck.yml --limit <host>
 
-### 2. Run Read-Only Precheck
+# 3. Install official Wazuh 5.0.0 DEB ONLY (no Manager address or token needed)
+ansible-playbook playbooks/install.yml --limit <host> --tags precheck,install
 
-```bash
-ansible-playbook playbooks/precheck.yml --limit lab-ubuntu26-01
-```
+# 4. Enroll using a Wazuh 5.0.0 enrollment token (Manager endpoint extracted from token)
+ansible-playbook playbooks/install.yml --limit <host> --tags precheck,enroll \
+  -e wazuh_enrollment_token_file=/path/to/enroll.tok
 
-### 3. Install Official Wazuh 5.0.0 Agent (Install-Only — No Manager Address or Token Required)
+# 5. Preview and apply default native local configuration baseline
+ansible-playbook playbooks/configure.yml --limit <host> --check --diff
+ansible-playbook playbooks/configure.yml --limit <host>
 
-Stage the unmodified official vendor artifacts on `fleet` first (see `packages/wazuh/5.0.0/README.md`):
-- `packages/wazuh/5.0.0/amd64/wazuh-agent_5.0.0-1_amd64.deb`
-- `packages/wazuh/5.0.0/verification/GPG-KEY-WAZUH`
+# 6. Independently apply or remove a single native component or multi-instance XML block
+ansible-playbook playbooks/configure.yml --limit <host> -e '{"soc5_config_select": ["logging"]}'
+ansible-playbook playbooks/configure.yml --limit <host> -e '{"soc5_config_select": ["localfile/my-cmd"]}'
+ansible-playbook playbooks/configure.yml --limit <host> -e '{"soc5_config_remove": ["localfile/my-cmd"]}'
 
-```bash
-# Install ONLY (transfers DEB, verifies SHA-256 + _gpgbuilder signature, installs via local APT)
-ansible-playbook playbooks/install.yml --limit lab-ubuntu26-01 --tags precheck,install
-```
+# 7. Run strictly read-only 5-layer validation
+ansible-playbook playbooks/validate.yml --limit <host>
 
-### 4. Enroll Using a Wazuh 5.0.0 Enrollment Token (Single Source of Truth)
-
-No separate `wazuh_manager_address` is required — `roles/wazuh_enrollment` extracts the Manager host, optional port (default `1517`), and optional prefix (default `wazuh-manager`) via official `wazuh-agent-auth --show-token`, checks for conflicts if optional Manager vars are also set, tests reachability, enrolls via `0600` `--token-file` (shredded in `always:`), and polls `wazuh-agentd.state` until `connected`:
-
-```bash
-# Enroll ONLY on an already-installed host
-ansible-playbook playbooks/install.yml --limit lab-ubuntu26-01 --tags precheck,enroll \
-  -e wazuh_enrollment_token_file=/home/wazuh5/wazuh/certs/enroll.tok
-
-# Or run full install + enrollment in one command
-ansible-playbook playbooks/install.yml --limit lab-ubuntu26-01 \
-  -e wazuh_enrollment_token_file=/home/wazuh5/wazuh/certs/enroll.tok
-```
-
-### 5. Apply Local Configuration (Native XML/CONF Steps 1–3)
-
-See `docs/DECLARATIVE-CONFIG-ENGINE.md` for all six singleton native components (`active-response`, `agent-upgrade`, `internal-options`, `logging`, `labels`, `agent-local-flags`), multi-instance managed XML blocks (`localfile/<name>`, `wodle/<name>`, `socket/<name>`), deterministic file precedence (`hosts/` → `groups/` → `<os>/` → `common/`), additive inventory selection, isolated mount-namespace `wazuh-modulesd` staged validation, transaction locking, and verified rollback:
-
-```bash
-# Dry-run default native baseline with unified diff & fail-closed isolated staged validation (zero writes, zero restart)
-ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 --check --diff
-
-# Apply default native baseline (active-response, agent-upgrade, internal-options)
-ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01
-
-# Apply native logging.xml ONLY (resolves ubuntu24/logging.xml on Ubuntu 24, common/logging.xml elsewhere)
-ansible-playbook playbooks/configure.yml --limit lab-ubuntu24-01 \
-  -e '{"soc5_config_select": ["logging"]}'
-
-# Apply / update / ownership-safely remove multi-instance localfile, wodle, or socket blocks
-ansible-playbook playbooks/configure.yml --limit lab-ubuntu24-01 \
-  -e '{"soc5_config_select": ["localfile/disk-check", "wodle/custom-cmd", "socket/custom-sock"]}'
-ansible-playbook playbooks/configure.yml --limit lab-ubuntu24-01 \
-  -e '{"soc5_config_remove": ["localfile/disk-check"]}'
-
-# Apply a SINGLE native component (never modifies omitted components)
-ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 \
-  -e '{"soc5_config_select": ["active-response"]}'
-
-# Apply APT upgrade protection pin ONLY (zero unrelated config changes, zero service restart)
-ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 --tags configure \
-  -e wazuh_local_config_apt_only=true -e wazuh_local_config_apt_protection_state=present
-
-# Batched rollout across a group (1 host at a time)
-ansible-playbook playbooks/configure.yml --limit staging -e soc5_configure_serial=1
-```
-
-### 6. Run Strictly Read-Only 5-Layer Validation
-
-Validates package, 4-file identity, service/daemons & non-placeholder Manager endpoint, config/drift, and 4-stage telemetry (`startup` / `scan` / `synchronization` / `confirmed_delivery`) across `logs/ossec.log` and bounded daily rotated archives under `logs/wazuh/YYYY/Mon/ossec-DD*.log[.gz]`:
-
-```bash
-# Standard 5-layer validation across all targeted endpoints (Ubuntu 24.04, Ubuntu 26.04, Debian 13.x)
-ansible-playbook playbooks/validate.yml
-
-# Optional: export per-host JSON reports on Controller (logs/validation/ is gitignored)
-ansible-playbook playbooks/validate.yml -e wazuh_validation_write_report=true
-
-# Optional: validate an intentionally un-enrolled (install-only) endpoint
-ansible-playbook playbooks/validate.yml --limit <host> -e wazuh_validation_require_enrolled=false
-```
-
-### 7. Run Offline Unit & Ansible Integration Regression Tests (Controller-Local)
-
-```bash
+# 8. Run all offline Controller-local unit & Ansible integration tests
 python3 -m unittest discover -s tests -v
-ansible-playbook -i tests/integration/inventory.yml tests/integration/test_os_detection.yml
-ansible-playbook -i tests/integration/inventory.yml tests/integration/test_wazuh_validation.yml
-ansible-playbook -i tests/integration/inventory.yml tests/integration/test_wazuh_local_config.yml
-ansible-playbook -i tests/integration/inventory.yml tests/integration/test_native_config_pilot.yml
-ansible-playbook -i tests/integration/inventory.yml tests/integration/test_native_config_step2.yml
-ansible-playbook -i tests/integration/inventory.yml tests/integration/test_native_config_step3.yml
 ```
 
 ---
 
-## Migrating From Temporary Lab CA to Enterprise IAM Certificates
+## 8. Documentation Index
 
-No role or playbook changes are needed. Update **only** `inventory/group_vars/all/authentication.yml` (or set `SOC5_SSH_*` environment variables on the Controller):
-- Set `soc5_ssh_user` to the IAM-approved endpoint account.
-- Point `soc5_ssh_private_key_file` and `soc5_ssh_certificate_file` to the IAM-issued certificate paths (or set `soc5_ssh_use_agent: true` if IAM loads short-lived certificates into `ssh-agent`).
-- Keep `soc5_ssh_strict_host_key_checking: "yes"` and verify endpoint host keys independently.
+| Document | Audience | Contents |
+| :--- | :--- | :--- |
+| [AGENTS.md](AGENTS.md) | Developers & AI Assistants | Mandatory design boundaries, coding/testing conventions, security locks, Git workflow |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Architects & Developers | System boundaries, Mermaid diagrams, control plane vs. data plane, design decisions |
+| [docs/CONFIGURATION-OWNERSHIP.md](docs/CONFIGURATION-OWNERSHIP.md) | Security & Platform Engineers | Wazuh 5.0.0 Manager vs. Ansible ownership matrix, local options, protected files, banned 4.x options |
+| [docs/DECLARATIVE-CONFIG-ENGINE.md](docs/DECLARATIVE-CONFIG-ENGINE.md) | Developers & Operators | Native XML/CONF catalog, 5-tier precedence, managed XML blocks, isolated staged validation, rollback |
+| [docs/PROJECT-ROADMAP.md](docs/PROJECT-ROADMAP.md) | Leads & Contributors | Slice 1–5 status, verified vs. planned vs. deferred capabilities, open decisions |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Operators & SREs | Step-by-step lifecycle commands, IAM SSH migration, batched rollout, backup/rollback, lease recovery |
+| [docs/TESTING.md](docs/TESTING.md) | Developers & QA | 48 unit tests, 6 Ansible integration suites, live lab acceptance checklists & outstanding lab tests |

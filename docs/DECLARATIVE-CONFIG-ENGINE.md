@@ -1,17 +1,19 @@
-# SOC5-ANSIBLE — Generic Declarative Configuration Engine Architecture (Slice 4)
+# SOC5-ANSIBLE — Declarative Local Configuration Engine (Slice 4 & Native Steps 1–3)
+
+> **Related Documents:** [README.md](../README.md) · [AGENTS.md](../AGENTS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [CONFIGURATION-OWNERSHIP.md](CONFIGURATION-OWNERSHIP.md) · [PROJECT-ROADMAP.md](PROJECT-ROADMAP.md) · [OPERATIONS.md](OPERATIONS.md) · [TESTING.md](TESTING.md)
 
 ## 1. Architecture & Responsibility Boundaries
 
-Slice 4 replaces hardcoded per-setting Python handlers with a **generic, domain-agnostic declarative configuration engine** (`roles/soc5_config_engine/`) reused by `roles/wazuh_local_config/` today and ready for future **Features**, **Custom Scripts**, and **External Tools** without modifying Python.
+`roles/soc5_config_engine/` provides a **scoped, comment-preserving declarative configuration engine** for Wazuh's endpoint-local XML and `KEY=VALUE` files, driven by native files under `configurations/` and coordinated by `roles/wazuh_local_config/`.
 
 | Layer / Component | Location | Responsibility |
 | :--- | :--- | :--- |
-| **Declarative Configuration Catalog** | `configurations/*.yml` | One independent YAML file per configuration unit (`api_version: soc5.config/v1`). Pure data — no procedural code or hardcoded Manager/host values. |
-| **Declarative Guardrail Policy** | `configurations/policy/wazuh-5.0-guardrails.yml` | Canonical ownership allowlist, forbidden Manager-owned XML sections, protected `<agent>` subtrees, banned 4.x patterns, permanent security locks (`wazuh_modules.unmask_credentials=0`), and enforced security defaults (`*.remote_commands=0`). |
-| **Generic Configuration Engine** | `roles/soc5_config_engine/` | Controller catalog compiler (`compile_plan.py`) + stdlib-only endpoint transaction engine (`config_engine.py`): reusable comment-preserving multi-root XML & per-unit KV processors, automatic overlap detection, dependency/conflict resolution, canonical path enforcement, per-endpoint `flock` locking, concurrent modification detection, pluggable staged validation, atomic writes, `0700` SHA-256 backups, and verified rollback. |
+| **Native Configuration Catalog** | `configurations/{common,ubuntu24,ubuntu26,debian13,groups,hosts}/` | Native XML (`*.xml`) and `KEY=VALUE` (`internal-options.conf`) files — including multi-instance `<localfile\|wodle\|socket>/<name>.xml`. Pure data — no procedural code or hardcoded Manager/host values. |
+| **Declarative Guardrail Policy** | `configurations/policy/wazuh-5.0-guardrails.yml` | Canonical ownership allowlist, `managed_block_only_sections` (`localfile`, `wodle`, `socket`), forbidden Manager-owned XML sections, protected `<agent>` subtrees, banned 4.x patterns, permanent security locks (`wazuh_modules.unmask_credentials=0`), and enforced security defaults (`*.remote_commands=0`). |
+| **Configuration Engine** | `roles/soc5_config_engine/` | Controller compiler (`compile_plan.py`) + stdlib-only endpoint transaction engine (`config_engine.py`): reusable comment-preserving multi-root XML, `xml_managed_block`, & per-unit KV processors, automatic overlap detection, canonical path enforcement, per-endpoint `flock` locking, concurrent modification detection, pluggable staged validation, atomic writes, `0700` SHA-256 backups, and verified rollback. |
 | **Wazuh Local Config Coordinator** | `roles/wazuh_local_config/` | Thin Wazuh 5.0.0 coordinator: OS/package/4-file identity pre-guard, fail-closed isolated staged validation probe, delegates declarative units + specialized transforms to `soc5_config_engine`, restarts `wazuh-agent` only when required, enforces selection-aware **Core Validation (Layers 1–4)**, and drives **Verified Rollback**. |
 | **Specialized Operations** | `roles/wazuh_local_config/files/{wpk_ca_migration.py,apt_protection.py}` | Kept strictly separate from generic XML/KV processing while participating in the **same atomic transaction, backup manifest, and verified rollback** via the engine's `pre_transforms` hook. |
-| **Read-Only Validation** *(Slice 3, unchanged)* | `roles/wazuh_validation/` | Strictly read-only 5-layer verification reused as both the post-apply and post-rollback Core Validation (Layers 1–4) gate. |
+| **Read-Only Validation** *(Slice 3)* | `roles/wazuh_validation/` | Strictly read-only 5-layer verification reused as both the post-apply and post-rollback Core Validation (Layers 1–4) gate. |
 
 ---
 
@@ -130,7 +132,7 @@ Effective additive list = `(base + os + class + env + host) | unique | differenc
 - **Slice 4 baseline accepted:** `0368075` merged into `main`.
 - **Step 1 native pilot (`logging.xml`, `internal-options.conf`) accepted:** `f20822a` merged into `main` (`8fa691a`).
 - **Step 2 native XML migration & legacy YAML cleanup accepted:** Live baseline verified on Ubuntu 24.04, Ubuntu 26.04, and Debian 13, reversible non-empty `labels.xml` + `agent-local-flags.xml` live test passed (`fb02fdf`), obsolete legacy YAML files removed (`598c27f`), and merged into `main` (`1d9b869`).
-- **Step 3 multi-instance native XML (`localfile/<name>`, `wodle/<name>`, `socket/<name>`):** Dev-VM unit (`test_native_config_step3.py`) and real Ansible integration (`test_native_config_step3.yml`) verified; pending live lab acceptance before merging into `main`.
+- **Step 3 multi-instance native XML (`localfile/<name>`, `wodle/<name>`, `socket/<name>`) merged:** `792208e` merged into `main` (`79425c8`).
 - **APT protection default:** `wazuh_local_config_apt_protection_state: "unmanaged"` and `wazuh_local_config_apt_only: false` remain unchanged by default in `roles/wazuh_local_config/defaults/main.yml`.
 
 | Area | Verification Scope | Status |
@@ -139,7 +141,7 @@ Effective additive list = `(base + os + class + env + host) | unique | differenc
 | **Baseline deployment, 3-host idempotency, & Core Validation (Layers 1–4)** | **Live lab** (Ubuntu 24.04, Ubuntu 26.04, Debian 13.8 — accepted on `0368075`) + unit/integration | **Live verified & accepted** |
 | **Step 1 native `logging.xml` & `internal-options.conf` pilot** | **Live lab** (Ubuntu 24.04, Ubuntu 26.04, Debian 13 — accepted on `f20822a`, merged `8fa691a`) + unit/integration | **Live verified & merged** |
 | **Step 2 native XML migration & legacy YAML cleanup** | **Live lab** (3-OS baseline + reversible `labels.xml`/`agent-local-flags.xml` test & restore on `fb02fdf`; merged `1d9b869`) + unit/integration | **Live verified & merged** |
-| **Step 3 multi-instance `localfile`, `wodle`, `socket` managed XML blocks** | Dev-VM unit (`test_native_config_step3.py`) + real Ansible integration (`test_native_config_step3.yml`) | **Automated verified; pending live lab acceptance** |
+| **Step 3 multi-instance `localfile`, `wodle`, `socket` managed XML blocks** | Dev-VM unit (`test_native_config_step3.py`) + real Ansible integration (`test_native_config_step3.yml`) + live lab approved & merged (`79425c8`) | **Verified & merged** |
 | **APT-only dry-run (`wazuh_local_config_apt_only=true`)** | **Live lab** (3-host dry-run accepted on `0368075`, zero unrelated config changes, zero service restart) + real Ansible integration | **Live dry-run accepted** *(APT protection remains `unmanaged` by default)* |
 | **YAML-only extensibility, overlap/conflict rejection, unmanaged preservation** | Dev-VM unit (`test_config_engine.py`) + real Ansible integration (`test_wazuh_local_config.yml`) | **Automated verified** |
 | **Full-lifecycle transaction lease & `always:` cleanup** (apply → restart → Core Validation → rollback) | Dev-VM unit + real Ansible integration + live lab runs (`0368075`, `f20822a`, `fb02fdf`) | **Verified in automated & live runs** |
