@@ -21,8 +21,8 @@ Single-tree Ansible automation project for installing, enrolling, configuring, u
 | `docs/CONFIGURATION-OWNERSHIP.md` | **Implemented** | Verified Wazuh 5.0.0 Manager vs. Ansible ownership matrix (prerequisite before local config role) |
 | `playbooks/install.yml` (`wazuh_install`, `wazuh_enrollment`) | **Verified** | Offline DEB transfer + official `v5.0.0` `_gpgbuilder` signature verifier + token-driven `--token-file` enrollment (token = single source of truth); verified on Ubuntu 24.04, Ubuntu 26.04, and Debian 13.x |
 | `playbooks/validate.yml` (`wazuh_validation`) | **Verified** | Strictly read-only 5-layer validation (package, identity, service/daemons, config/drift, 4-stage telemetry with bounded daily rotated `.log.gz` recovery) distinguishing `passed`, `failed`, `disabled`, `not_applicable`, and `unavailable` |
-| `tests/` (`test_*.py`, `tests/integration/`) | **Verified** | 23 Python unit tests + real Ansible integration regression suites covering OS detection, 5-layer validation, midnight `.log.gz` rotation, stale evidence, disconnected/inconsistent states, and read-only guarantees |
-| `playbooks/configure.yml` (`wazuh_local_config`) | Next *(pending scope approval)* | Scoped local-only settings per `docs/CONFIGURATION-OWNERSHIP.md` with staged validation + backup/rollback |
+| `tests/` (`test_*.py`, `tests/integration/`) | **Verified** | 37 Python unit tests + 3 real Ansible integration regression suites covering OS detection, 5-layer validation, scoped local config, legacy WPK CA migration, staged `-c <staged> -t` validation, Core Layers 1–4 gate, and automatic rollback |
+| `playbooks/configure.yml` (`wazuh_local_config`) | **Implemented** *(pending lab acceptance)* | Comment-preserving multi-`<ossec_config>` local settings (`active-response` disabled, WPK upgrades + CA verification enabled & legacy CA migrated, `rootcheck.max_pid=32768`, 3× `remote_commands=0`, locked `unmask_credentials=0`, opt-in logging/labels/agent-local/APT pin), staged `-c <staged> -t` validation, `--check`/`--diff`, atomic backup/rollback, Core Validation (Layers 1–4) gate |
 | `playbooks/features.yml` | Planned | Modular optional agent-side feature roles (only when Manager cannot own them centrally) |
 | `playbooks/tools.yml` | Planned | Modular external tool roles (add/update/remove lifecycle using existing Nexus APT) |
 | `playbooks/site.yml` | Planned | End-to-end orchestration playbook composing the modular lifecycle playbooks |
@@ -36,7 +36,7 @@ playbooks/
 ├── site.yml          # [PLANNED] Full orchestrated lifecycle
 ├── precheck.yml      # [VERIFIED] Read-only endpoint & identity precheck
 ├── install.yml       # [VERIFIED] Offline verified DEB install + token-driven enrollment
-├── configure.yml     # [NEXT] Scoped local configuration add/update/remove (pending scope approval)
+├── configure.yml     # [IMPLEMENTED] Scoped local configuration add/update/remove (pending lab acceptance)
 ├── features.yml      # [PLANNED] Modular local feature add/update/remove
 ├── tools.yml         # [PLANNED] Modular external tool add/update/remove
 └── validate.yml      # [VERIFIED] Read-only 5-layer post-change & drift validation
@@ -88,7 +88,25 @@ ansible-playbook playbooks/install.yml --limit lab-ubuntu26-01 \
   -e wazuh_enrollment_token_file=/home/wazuh5/wazuh/certs/enroll.tok
 ```
 
-### 5. Run Strictly Read-Only 5-Layer Validation
+### 5. Apply Scoped Local Configuration (Check/Diff, Staged Validation, Core Gate & Automatic Rollback)
+
+Applies approved local-only settings without overwriting `/var/ossec/etc/ossec.conf` or touching Manager-owned sections, enrollment settings, or identity files. Verifies staged `-c <staged> -t` validation (valid + invalid candidates) before mutating live config, restarts `wazuh-agent` only when required, enforces **Core Validation (Layers 1–4)** (unavailable Layer 5 telemetry does not trigger rollback), and automatically rolls back from `/var/ossec/backup/soc5-local-config/` on restart or Core Validation failure:
+
+```bash
+# Dry-run with unified diff and staged `-c <staged> -t` validation (zero writes, zero restart)
+ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 --check --diff
+
+# Apply approved baseline on one endpoint
+ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01
+
+# Batched rollout across a group (1 host at a time)
+ansible-playbook playbooks/configure.yml --limit staging -e soc5_configure_serial=1
+
+# Run ONLY the local configuration role independently
+ansible-playbook playbooks/configure.yml --limit lab-debian13-01 --tags configure
+```
+
+### 6. Run Strictly Read-Only 5-Layer Validation
 
 Validates package, 4-file identity, service/daemons & non-placeholder Manager endpoint, config/drift, and 4-stage telemetry (`startup` / `scan` / `synchronization` / `confirmed_delivery`) across `logs/ossec.log` and bounded daily rotated archives under `logs/wazuh/YYYY/Mon/ossec-DD*.log[.gz]`:
 
@@ -103,12 +121,13 @@ ansible-playbook playbooks/validate.yml -e wazuh_validation_write_report=true
 ansible-playbook playbooks/validate.yml --limit <host> -e wazuh_validation_require_enrolled=false
 ```
 
-### 6. Run Offline Unit & Ansible Integration Regression Tests (Controller-Local)
+### 7. Run Offline Unit & Ansible Integration Regression Tests (Controller-Local)
 
 ```bash
 python3 -m unittest discover -s tests -v
 ansible-playbook -i tests/integration/inventory.yml tests/integration/test_os_detection.yml
 ansible-playbook -i tests/integration/inventory.yml tests/integration/test_wazuh_validation.yml
+ansible-playbook -i tests/integration/inventory.yml tests/integration/test_wazuh_local_config.yml
 ```
 
 ---

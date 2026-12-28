@@ -1,0 +1,98 @@
+---
+# Default variables for roles/wazuh_local_config (Wazuh 5.0.0 Scoped Local Configuration)
+#
+# Ownership contract (see docs/CONFIGURATION-OWNERSHIP.md):
+# - Never overwrites /var/ossec/etc/ossec.conf wholesale.
+# - Preserves XML comments, unmanaged settings, and multiple sibling <ossec_config> blocks.
+# - Never modifies Manager-owned sections (<syscheck>, <wodle>, <sca>, <rootcheck>,
+#   <localfile>, <socket>, <anti_tampering>, <agent-info>, <agent><batch>),
+#   enrollment/connection settings (<agent><manager>, <agent><ssl>, <agent><enrollment>),
+#   or the 4 enrollment identity files.
+
+# Supported OS platforms (inherits soc5_supported_os from inventory/group_vars/all/defaults.yml)
+wazuh_local_config_supported_os: "{{ soc5_supported_os | default({'Ubuntu': ['24.04', '26.04'], 'Debian': ['13']}) }}"
+wazuh_local_config_supported_architectures: "{{ soc5_supported_architectures | default(['x86_64', 'aarch64']) }}"
+
+# Prerequisite check: prove all 5 Wazuh 5.0.0 daemons accept valid and reject invalid staged `-c <staged> -t` configs
+wazuh_local_config_verify_staged_validator: true
+
+# Approved Slice 4 baseline for /var/ossec/etc/local_internal_options.conf:
+# - rootcheck.max_pid remains 32768 until performance benchmarking is completed.
+# - All three remote_commands flags are enforced to 0.
+# - wazuh_modules.unmask_credentials is permanently locked to 0.
+# Comments and unmanaged admin keys (e.g. *.debug) outside the SOC5 block are preserved.
+wazuh_local_config_internal_options:
+  rootcheck.max_pid: "32768"
+  sca.remote_commands: "0"
+  wazuh_command.remote_commands: "0"
+  logcollector.remote_commands: "0"
+  wazuh_modules.unmask_credentials: "0"
+
+# Optional list of managed/unmanaged keys to remove (refuses locked security keys)
+wazuh_local_config_remove_internal_options: []
+
+# Enforces remote_commands=0 defaults and prevents removing remote_commands keys.
+# Note: wazuh_modules.unmask_credentials=0 is ALWAYS locked regardless of this flag.
+wazuh_local_config_enforce_security_locks: true
+
+# Active Response: disabled by default on Linux endpoints; migrates legacy WPK CA tags
+# (<ca_verification>, <ca_store>) out of <active-response> into <agent-upgrade>.
+wazuh_local_config_active_response:
+  state: "present"
+  disabled: true
+  migrate_legacy_wpk_ca: true
+  repeated_offenders: ""
+  remove_repeated_offenders: false
+
+# Native WPK upgrades & CA verification: kept enabled by default.
+# When ca_stores is empty ([]), preserves any existing/migrated <ca_store> or defaults to etc/wpk_root.pem.
+wazuh_local_config_agent_upgrade:
+  state: "present"
+  enabled: true
+  ca_verification_enabled: true
+  ca_stores: []
+
+# Opt-in local <logging> section (unmanaged by default; state: unmanaged | present | absent)
+wazuh_local_config_logging:
+  state: "unmanaged"
+  log_format: "plain"
+
+# Opt-in local <labels> section (unmanaged by default; state: unmanaged | present | absent)
+wazuh_local_config_labels:
+  state: "unmanaged"
+  items: []
+
+# Opt-in local-only <agent> children (unmanaged by default).
+# Allowed keys ONLY: config-profile, notify_time, auto_restart, stats_report, config_report.
+# Protected keys (manager, ssl, enrollment, batch) are hard-rejected.
+wazuh_local_config_agent_local: {}
+
+# Opt-in APT upgrade protection for wazuh-agent (unmanaged by default pending WPK compatibility testing).
+# Values: unmanaged | present | absent
+# Changing APT protection never triggers a wazuh-agent service restart.
+wazuh_local_config_apt_protection_state: "unmanaged"
+wazuh_local_config_apt_pin_path: "/etc/apt/preferences.d/99-soc5-wazuh-agent"
+wazuh_local_config_apt_pin_priority: -1
+
+# Always run staged `-c <staged> -t` validation even on no-op runs (default false; always runs when any file changes)
+wazuh_local_config_always_validate_staged: false
+
+# Backup, service restart, post-change Core Validation (Layers 1-4), and automatic rollback
+wazuh_local_config_backup_root: "{{ wazuh_agent_base_dir }}/backup/soc5-local-config"
+wazuh_local_config_service_name: "wazuh-agent"
+wazuh_local_config_manage_service: true
+wazuh_local_config_allow_unenrolled_restart: false
+wazuh_local_config_run_core_validation: true
+wazuh_local_config_rollback_on_failure: true
+wazuh_local_config_connect_retries: 10
+wazuh_local_config_connect_delay: 2
+
+# Display unified config diffs when changes are detected (in --check or real runs)
+wazuh_local_config_show_diff: true
+
+# Privilege escalation & integration-test hooks (leave defaults in lab/production)
+wazuh_local_config_become: true
+wazuh_local_config_use_validation_role: true
+wazuh_local_config_core_check_telemetry: false
+wazuh_local_config_service_restart_command: ""
+wazuh_local_config_skip_dpkg_check: false

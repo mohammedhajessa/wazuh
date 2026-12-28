@@ -1,0 +1,48 @@
+---
+# SOC5-ANSIBLE — Wazuh 5.0.0 Scoped Local Configuration Playbook
+#
+# Composes independent roles cleanly with host/group targeting (`--limit`) and
+# optional batched deployment (`-e soc5_configure_serial=1` or `'20%'`):
+#   1. precheck            (--tags precheck)   Read-only OS, APT & 4-file identity safety check
+#   2. wazuh_local_config  (--tags configure)  Scoped ossec.conf & local_internal_options.conf
+#                                              + staged `-c <staged> -t` check + Core Layers 1-4 gate + rollback
+#   3. wazuh_validation    (--tags validate)   Optional full 5-layer read-only validation report
+#
+# Usage examples:
+#   # Dry-run with unified diff on one endpoint (zero changes, runs staged -c <staged> -t):
+#   ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 --check --diff
+#
+#   # Apply approved local configuration baseline on a single endpoint:
+#   ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01
+#
+#   # Batched rollout across a group (1 host at a time, halting batch on failure):
+#   ansible-playbook playbooks/configure.yml --limit staging -e soc5_configure_serial=1
+#
+#   # Run ONLY the local configuration role independently (skips precheck & trailing full validate):
+#   ansible-playbook playbooks/configure.yml --limit lab-debian13-01 --tags configure
+
+- name: SOC5 | Wazuh 5.0.0 Scoped Local Configuration Lifecycle
+  hosts: all
+  gather_facts: true
+  become: false
+  serial: "{{ soc5_configure_serial | default('100%') }}"
+  roles:
+    - role: precheck
+      tags:
+        - precheck
+
+    - role: wazuh_local_config
+      tags:
+        - configure
+
+    - role: wazuh_validation
+      when:
+        - not ansible_check_mode
+        - soc5_configure_run_full_validation | default(true) | bool
+      vars:
+        wazuh_validation_require_enrolled: "{{ (wazuh_local_config_identity_state | default('enrolled_complete')) == 'enrolled_complete' }}"
+        wazuh_validation_require_apt_protection: "{{ (wazuh_local_config_apt_protection_state | default('unmanaged')) == 'present' }}"
+        wazuh_validation_expected_local_internal_options: "{{ wazuh_local_config_apply_result.effective_internal_options | default({}) }}"
+        wazuh_validation_fail_on_unavailable: false
+      tags:
+        - validate

@@ -1,0 +1,416 @@
+---
+# SOC5-ANSIBLE — Scoped, Comment-Preserving Wazuh 5.0.0 Local Configuration Role
+#
+# Strict guarantees:
+# - Independently runnable (verifies OS, package presence, and 4-file identity safety).
+# - Supports multiple sibling <ossec_config> blocks; preserves comments & unmanaged settings.
+# - Never overwrites ossec.conf wholesale or modifies Manager-owned/enrollment sections or identity files.
+# - Verifies staged `-c <staged> -t` validation (valid + invalid candidates) before mutating live config.
+# - Supports --check, unified diffs, atomic replacement, backups, automatic rollback, and idempotency.
+# - Restarts wazuh-agent ONLY when required (never on no-op or APT-pin-only runs).
+# - Uses Core Validation (Layers 1-4) as the mandatory post-change gate; unavailable telemetry never triggers rollback.
+
+- name: LocalConfig | Run OS support and inventory OS group classification checks
+  ansible.builtin.import_tasks: os_check.yml
+
+- name: LocalConfig | Validate APT protection state parameter
+  ansible.builtin.assert:
+    that:
+      - wazuh_local_config_apt_protection_state in ['unmanaged', 'present', 'absent']
+    fail_msg: >-
+      Invalid wazuh_local_config_apt_protection_state '{{ wazuh_local_config_apt_protection_state }}'
+      (expected 'unmanaged', 'present', or 'absent').
+
+- name: LocalConfig | Verify wazuh-agent package is installed (read-only)
+  ansible.builtin.command:
+    argv:
+      - dpkg-query
+      - -W
+      - "-f=${Status}\n"
+      - wazuh-agent
+  register: wazuh_local_config_dpkg
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: not (wazuh_local_config_skip_dpkg_check | bool)
+
+- name: LocalConfig | Assert wazuh-agent package is installed
+  ansible.builtin.assert:
+    that:
+      - wazuh_local_config_dpkg.rc == 0
+      - "'install ok installed' in wazuh_local_config_dpkg.stdout"
+    fail_msg: >-
+      wazuh-agent is not installed on {{ inventory_hostname }}.
+      Run playbooks/install.yml before playbooks/configure.yml.
+  when: not (wazuh_local_config_skip_dpkg_check | bool)
+
+- name: LocalConfig | Inspect live ossec.conf metadata (stat only, follow=false)
+  ansible.builtin.stat:
+    path: "{{ wazuh_agent_base_dir }}/etc/ossec.conf"
+    follow: false
+  become: "{{ wazuh_local_config_become | bool }}"
+  check_mode: false
+  register: wazuh_local_config_ossec_stat
+
+- name: LocalConfig | Assert live ossec.conf exists as a regular non-symlink file
+  ansible.builtin.assert:
+    that:
+      - wazuh_local_config_ossec_stat.stat.exists | bool
+      - wazuh_local_config_ossec_stat.stat.isreg | bool
+      - not (wazuh_local_config_ossec_stat.stat.islnk | bool)
+    fail_msg: >-
+      Expected regular non-symlink {{ wazuh_agent_base_dir }}/etc/ossec.conf on {{ inventory_hostname }}.
+
+- name: LocalConfig | Inspect all 4 Wazuh 5.0.0 identity files (stat only, follow=false, never reads secrets)
+  ansible.builtin.stat:
+    path: "{{ item.value }}"
+    follow: false
+  loop: "{{ wazuh_agent_identity_files | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  become: "{{ wazuh_local_config_become | bool }}"
+  check_mode: false
+  register: wazuh_local_config_id_stats
+
+- name: LocalConfig | Check PEM header in root-ca.pem when present as regular non-symlink file
+  ansible.builtin.command:
+    argv:
+      - grep
+      - -q
+      - "BEGIN CERTIFICATE"
+      - "{{ wazuh_agent_identity_files.root_ca }}"
+  become: "{{ wazuh_local_config_become | bool }}"
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: wazuh_local_config_root_ca_pem
+  when: >-
+    (wazuh_local_config_id_stats.results
+     | selectattr('item.key', 'equalto', 'root_ca') | list | first).stat.exists | bool
+    and (wazuh_local_config_id_stats.results
+     | selectattr('item.key', 'equalto', 'root_ca') | list | first).stat.isreg | bool
+    and not ((wazuh_local_config_id_stats.results
+     | selectattr('item.key', 'equalto', 'root_ca') | list | first).stat.islnk | bool)
+
+- name: LocalConfig | Classify 4-file Wazuh 5.0.0 identity state
+  ansible.builtin.set_fact:
+    wazuh_local_config_id_map: "{{ dict(wazuh_local_config_id_stats.results | map(attribute='item.key') | zip(wazuh_local_config_id_stats.results | map(attribute='stat'))) }}"
+
+- name: LocalConfig | Evaluate identity file integrity flags
+  ansible.builtin.set_fact:
+    wazuh_local_config_ck_nonempty: >-
+      {{
+        (wazuh_local_config_id_map.client_keys.exists | bool)
+        and (wazuh_local_config_id_map.client_keys.isreg | bool)
+        and (not (wazuh_local_config_id_map.client_keys.islnk | bool))
+        and ((wazuh_local_config_id_map.client_keys.size | default(0) | int) > 0)
+      }}
+    wazuh_local_config_ck_absent_or_empty: >-
+      {{
+        (not (wazuh_local_config_id_map.client_keys.exists | bool))
+        or (
+          (wazuh_local_config_id_map.client_keys.isreg | bool)
+          and (not (wazuh_local_config_id_map.client_keys.islnk | bool))
+          and ((wazuh_local_config_id_map.client_keys.size | default(0) | int) == 0)
+        )
+      }}
+    wazuh_local_config_ca_valid: >-
+      {{
+        (wazuh_local_config_id_map.root_ca.exists | bool)
+        and (wazuh_local_config_id_map.root_ca.isreg | bool)
+        and (not (wazuh_local_config_id_map.root_ca.islnk | bool))
+        and ((wazuh_local_config_id_map.root_ca.size | default(0) | int) > 0)
+        and ((wazuh_local_config_root_ca_pem.rc | default(1)) == 0)
+      }}
+    wazuh_local_config_anchor_valid: >-
+      {{
+        (wazuh_local_config_id_map.anchor_committed.exists | bool)
+        and (wazuh_local_config_id_map.anchor_committed.isreg | bool)
+        and (not (wazuh_local_config_id_map.anchor_committed.islnk | bool))
+      }}
+    wazuh_local_config_reenroll_valid: >-
+      {{
+        (wazuh_local_config_id_map.reenroll_secret.exists | bool)
+        and (wazuh_local_config_id_map.reenroll_secret.isreg | bool)
+        and (not (wazuh_local_config_id_map.reenroll_secret.islnk | bool))
+        and ((wazuh_local_config_id_map.reenroll_secret.size | default(0) | int) > 0)
+      }}
+    wazuh_local_config_other_three_absent: >-
+      {{
+        (not (wazuh_local_config_id_map.root_ca.exists | bool))
+        and (not (wazuh_local_config_id_map.anchor_committed.exists | bool))
+        and (not (wazuh_local_config_id_map.reenroll_secret.exists | bool))
+      }}
+
+- name: LocalConfig | Derive deterministic endpoint identity state
+  ansible.builtin.set_fact:
+    wazuh_local_config_identity_state: >-
+      {%- if (wazuh_local_config_ck_nonempty | bool)
+             and (wazuh_local_config_ca_valid | bool)
+             and (wazuh_local_config_anchor_valid | bool)
+             and (wazuh_local_config_reenroll_valid | bool) -%}
+        enrolled_complete
+      {%- elif (wazuh_local_config_ck_absent_or_empty | bool)
+               and (wazuh_local_config_other_three_absent | bool) -%}
+        installed_not_enrolled
+      {%- else -%}
+        inconsistent_identity
+      {%- endif -%}
+
+- name: LocalConfig | Fail fast if partial or inconsistent Wazuh 5.0.0 identity state is detected
+  ansible.builtin.fail:
+    msg: >-
+      Refusing to modify local configuration on {{ inventory_hostname }}:
+      detected inconsistent_identity (partial, malformed, or symlinked enrollment identity files).
+      Investigate manually without silently deleting identity files.
+  when: wazuh_local_config_identity_state == 'inconsistent_identity'
+
+- name: LocalConfig | Verify staged `-c <staged> -t` validation accepts valid and rejects invalid candidates
+  ansible.builtin.script:
+    cmd: >-
+      manage_local_config.py
+      --verify-staged-validation "{{ wazuh_agent_base_dir }}"
+    executable: "{{ ansible_facts['python']['executable'] }}"
+  become: "{{ wazuh_local_config_become | bool }}"
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: wazuh_local_config_staged_probe_raw
+  when: wazuh_local_config_verify_staged_validator | bool
+
+- name: LocalConfig | Parse staged validator capability probe output
+  ansible.builtin.set_fact:
+    wazuh_local_config_staged_probe: "{{ wazuh_local_config_staged_probe_raw.stdout | from_json }}"
+  when:
+    - wazuh_local_config_verify_staged_validator | bool
+    - (wazuh_local_config_staged_probe_raw.stdout | default('') | trim) | length > 0
+
+- name: LocalConfig | Assert staged validator capability passed (valid accepted AND invalid rejected)
+  ansible.builtin.assert:
+    that:
+      - wazuh_local_config_staged_probe is defined
+      - wazuh_local_config_staged_probe.ok | default(false) | bool
+      - wazuh_local_config_staged_probe.valid_staged_passed | default(false) | bool
+      - wazuh_local_config_staged_probe.invalid_staged_rejected | default(false) | bool
+    fail_msg: >-
+      Staged `-c <staged> -t` validation prerequisite FAILED on {{ inventory_hostname }}:
+      rc={{ wazuh_local_config_staged_probe_raw.rc | default('n/a') }},
+      result={{ wazuh_local_config_staged_probe | default(wazuh_local_config_staged_probe_raw.stderr | default('no output')) }}.
+    success_msg: >-
+      Staged `-c <staged> -t` validation verified on {{ inventory_hostname }}
+      (valid candidate accepted by all 5 daemons; invalid candidate rejected).
+  when: wazuh_local_config_verify_staged_validator | bool
+
+- name: LocalConfig | Build non-secret scoped local configuration payload
+  ansible.builtin.set_fact:
+    wazuh_local_config_payload:
+      base_dir: "{{ wazuh_agent_base_dir }}"
+      backup_root: "{{ wazuh_local_config_backup_root }}"
+      always_validate_staged: "{{ wazuh_local_config_always_validate_staged | bool }}"
+      enforce_security_locks: "{{ wazuh_local_config_enforce_security_locks | bool }}"
+      internal_options: "{{ wazuh_local_config_internal_options }}"
+      remove_internal_options: "{{ wazuh_local_config_remove_internal_options }}"
+      ossec_config:
+        active_response: "{{ wazuh_local_config_active_response }}"
+        agent_upgrade: "{{ wazuh_local_config_agent_upgrade }}"
+        logging: "{{ wazuh_local_config_logging }}"
+        labels: "{{ wazuh_local_config_labels }}"
+        agent_local: "{{ wazuh_local_config_agent_local }}"
+
+- name: LocalConfig | Apply (or dry-run in --check mode) scoped Wazuh 5.0.0 local configuration
+  ansible.builtin.script:
+    cmd: >-
+      manage_local_config.py
+      --config-b64 "{{ wazuh_local_config_payload | to_json | b64encode }}"
+      {{ '--check' if ansible_check_mode else '' }}
+    executable: "{{ ansible_facts['python']['executable'] }}"
+  become: "{{ wazuh_local_config_become | bool }}"
+  check_mode: false
+  failed_when: false
+  register: wazuh_local_config_apply_raw
+  changed_when: >-
+    (wazuh_local_config_apply_raw.rc == 0)
+    and ((wazuh_local_config_apply_raw.stdout | default('{}') | from_json).changed | default(false) | bool)
+
+- name: LocalConfig | Parse scoped local configuration manager output
+  ansible.builtin.set_fact:
+    wazuh_local_config_apply_result: "{{ wazuh_local_config_apply_raw.stdout | from_json }}"
+  when: (wazuh_local_config_apply_raw.stdout | default('') | trim) | length > 0
+
+- name: LocalConfig | Fail cleanly if scoped local configuration validation or apply failed
+  ansible.builtin.fail:
+    msg: >-
+      Scoped Wazuh 5.0.0 local configuration FAILED on {{ inventory_hostname }}
+      (rc={{ wazuh_local_config_apply_raw.rc }}):
+      {{ wazuh_local_config_apply_result.error | default(wazuh_local_config_apply_raw.stderr | default('unknown error')) }}
+      | staged_validation={{ wazuh_local_config_apply_result.staged_validation | default({}) }}
+  when: >-
+    (wazuh_local_config_apply_raw.rc != 0)
+    or (wazuh_local_config_apply_result is not defined)
+    or (not (wazuh_local_config_apply_result.ok | default(false) | bool))
+
+- name: LocalConfig | Display unified configuration diffs when changes are detected
+  ansible.builtin.debug:
+    msg:
+      ossec_conf_diff: "{{ wazuh_local_config_apply_result.diffs['ossec.conf'] | default('') }}"
+      local_internal_options_diff: "{{ wazuh_local_config_apply_result.diffs['local_internal_options.conf'] | default('') }}"
+  when:
+    - (ansible_diff_mode | default(false) | bool) or (wazuh_local_config_show_diff | bool)
+    - wazuh_local_config_apply_result.changed | default(false) | bool
+
+- name: LocalConfig | Manage opt-in APT upgrade protection pin for wazuh-agent (never restarts service)
+  ansible.builtin.copy:
+    dest: "{{ wazuh_local_config_apt_pin_path }}"
+    content: |
+      # Managed by SOC5-ANSIBLE (roles/wazuh_local_config)
+      # Prevents accidental ordinary APT upgrades of wazuh-agent; WPK upgrades remain unaffected.
+      Package: wazuh-agent
+      Pin: release *
+      Pin-Priority: {{ wazuh_local_config_apt_pin_priority | int }}
+    mode: "0644"
+  become: "{{ wazuh_local_config_become | bool }}"
+  register: wazuh_local_config_apt_pin_present
+  when: wazuh_local_config_apt_protection_state == 'present'
+
+- name: LocalConfig | Remove opt-in APT upgrade protection pin for wazuh-agent when state is absent
+  ansible.builtin.file:
+    path: "{{ wazuh_local_config_apt_pin_path }}"
+    state: absent
+  become: "{{ wazuh_local_config_become | bool }}"
+  register: wazuh_local_config_apt_pin_absent
+  when: wazuh_local_config_apt_protection_state == 'absent'
+
+- name: LocalConfig | Initialize restart and rollback tracking facts
+  ansible.builtin.set_fact:
+    wazuh_local_config_service_restarted: false
+    wazuh_local_config_core_validation_passed: false
+    wazuh_local_config_rolled_back: false
+    wazuh_local_config_should_restart: >-
+      {{
+        (not ansible_check_mode)
+        and (wazuh_local_config_manage_service | bool)
+        and (wazuh_local_config_apply_result.restart_required | default(false) | bool)
+        and (
+          (wazuh_local_config_identity_state == 'enrolled_complete')
+          or (wazuh_local_config_allow_unenrolled_restart | bool)
+        )
+      }}
+
+- name: LocalConfig | Restart wazuh-agent when required and enforce Core Validation (Layers 1-4) with automatic rollback
+  when:
+    - not ansible_check_mode
+    - wazuh_local_config_apply_result.changed | default(false) | bool
+  block:
+    - name: LocalConfig | Restart wazuh-agent via systemd after validated local config change
+      ansible.builtin.systemd:
+        name: "{{ wazuh_local_config_service_name }}"
+        state: restarted
+      become: "{{ wazuh_local_config_become | bool }}"
+      when:
+        - wazuh_local_config_should_restart | bool
+        - (wazuh_local_config_service_restart_command | default('') | trim) | length == 0
+
+    - name: LocalConfig | Restart wazuh-agent via custom restart command hook (test harness only)
+      ansible.builtin.shell: "{{ wazuh_local_config_service_restart_command }}"
+      become: "{{ wazuh_local_config_become | bool }}"
+      when:
+        - wazuh_local_config_should_restart | bool
+        - (wazuh_local_config_service_restart_command | default('') | trim) | length > 0
+
+    - name: LocalConfig | Record wazuh-agent restart completion
+      ansible.builtin.set_fact:
+        wazuh_local_config_service_restarted: true
+      when: wazuh_local_config_should_restart | bool
+
+    - name: LocalConfig | Run mandatory post-change Core Validation (Layers 1-4) gate
+      ansible.builtin.include_tasks: core_validation_gate.yml
+      when: wazuh_local_config_run_core_validation | bool
+
+    - name: LocalConfig | Record Core Validation (Layers 1-4) pass state
+      ansible.builtin.set_fact:
+        wazuh_local_config_core_validation_passed: true
+      when: wazuh_local_config_run_core_validation | bool
+
+  rescue:
+    - name: LocalConfig | Capture post-change failure reason before rollback
+      ansible.builtin.set_fact:
+        wazuh_local_config_failure_reason: >-
+          {{
+            ansible_failed_result.msg
+            | default(ansible_failed_result.stderr | default('Restart or Core Validation (Layers 1-4) failed'))
+          }}
+
+    - name: LocalConfig | Roll back ossec.conf and local_internal_options.conf from pre-change backup
+      ansible.builtin.script:
+        cmd: >-
+          manage_local_config.py
+          --rollback "{{ wazuh_local_config_apply_result.backup_dir }}"
+        executable: "{{ ansible_facts['python']['executable'] }}"
+      become: "{{ wazuh_local_config_become | bool }}"
+      register: wazuh_local_config_rollback_raw
+      when:
+        - wazuh_local_config_rollback_on_failure | bool
+        - (wazuh_local_config_apply_result.backup_dir | default('')) | length > 0
+
+    - name: LocalConfig | Restart wazuh-agent after restoring backup configuration (best-effort)
+      ansible.builtin.systemd:
+        name: "{{ wazuh_local_config_service_name }}"
+        state: restarted
+      become: "{{ wazuh_local_config_become | bool }}"
+      ignore_errors: true
+      when:
+        - wazuh_local_config_rollback_on_failure | bool
+        - (wazuh_local_config_apply_result.backup_dir | default('')) | length > 0
+        - wazuh_local_config_should_restart | bool
+        - (wazuh_local_config_service_restart_command | default('') | trim) | length == 0
+
+    - name: LocalConfig | Restart wazuh-agent via custom hook after rollback (test harness only)
+      ansible.builtin.shell: "{{ wazuh_local_config_service_restart_command }}"
+      become: "{{ wazuh_local_config_become | bool }}"
+      ignore_errors: true
+      when:
+        - wazuh_local_config_rollback_on_failure | bool
+        - (wazuh_local_config_apply_result.backup_dir | default('')) | length > 0
+        - wazuh_local_config_should_restart | bool
+        - (wazuh_local_config_service_restart_command | default('') | trim) | length > 0
+
+    - name: LocalConfig | Mark automatic rollback completed
+      ansible.builtin.set_fact:
+        wazuh_local_config_rolled_back: true
+      when:
+        - wazuh_local_config_rollback_on_failure | bool
+        - (wazuh_local_config_apply_result.backup_dir | default('')) | length > 0
+
+    - name: LocalConfig | Report failure and automatic rollback outcome
+      ansible.builtin.fail:
+        msg: >-
+          Local configuration change on {{ inventory_hostname }} FAILED post-change gate and was
+          {{ 'AUTOMATICALLY ROLLED BACK from ' + wazuh_local_config_apply_result.backup_dir if (wazuh_local_config_rolled_back | bool) else 'NOT rolled back (rollback disabled or no backup)' }}.
+          Original failure: {{ wazuh_local_config_failure_reason }}
+
+- name: LocalConfig | Assemble structured per-host local configuration summary
+  ansible.builtin.set_fact:
+    wazuh_local_config_summary:
+      host: "{{ inventory_hostname }}"
+      os: "{{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}"
+      arch: "{{ ansible_facts['architecture'] }}"
+      check_mode: "{{ ansible_check_mode | bool }}"
+      identity_state: "{{ wazuh_local_config_identity_state }}"
+      staged_validator_verified: "{{ (wazuh_local_config_staged_probe.ok | default(false) | bool) if (wazuh_local_config_verify_staged_validator | bool) else false }}"
+      config_changed: "{{ wazuh_local_config_apply_result.changed | default(false) | bool }}"
+      changed_files: "{{ wazuh_local_config_apply_result.changed_files | default([]) }}"
+      migrations: "{{ wazuh_local_config_apply_result.migrations | default([]) }}"
+      backup_dir: "{{ wazuh_local_config_apply_result.backup_dir | default('') }}"
+      apt_protection_state: "{{ wazuh_local_config_apt_protection_state }}"
+      apt_protection_changed: >-
+        {{
+          (wazuh_local_config_apt_pin_present.changed | default(false) | bool)
+          or (wazuh_local_config_apt_pin_absent.changed | default(false) | bool)
+        }}
+      service_restarted: "{{ wazuh_local_config_service_restarted | bool }}"
+      core_validation_passed: "{{ wazuh_local_config_core_validation_passed | bool }}"
+      rolled_back: "{{ wazuh_local_config_rolled_back | bool }}"
+
+- name: LocalConfig | Display structured per-host local configuration summary
+  ansible.builtin.debug:
+    var: wazuh_local_config_summary
