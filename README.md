@@ -1,47 +1,49 @@
 # SOC5-ANSIBLE — Wazuh 5.0.0 Endpoint Lifecycle Management
 
-Single-tree Ansible automation project for installing, enrolling, configuring, updating, validating, and maintaining **Wazuh 5.0.0** agents and future security tools across offline Linux endpoints:
+Focused, single-tree Ansible automation for installing, enrolling, locally configuring, validating, and maintaining **Wazuh 5.0.0** agents — plus independent external tools and custom scripts as needed — across offline Linux endpoints:
 
 - **Servers:** Ubuntu Server 24.04 LTS & 26.04 LTS (Staging and Production)
 - **Workstations:** Debian 13 (600+ desktops/laptops)
-- **Package infrastructure:** Official unmodified Wazuh DEB transferred from Ansible Controller + existing **Sonatype Nexus** APT repository (unchanged)
+- **Package infrastructure:** Official unmodified Wazuh DEB transferred from Ansible Controller + existing endpoint APT repositories (never modified by Ansible)
 - **Authentication:** Isolated SSH certificate authentication (temporary Lab CA now, enterprise IAM SSH CA later — zero role/playbook changes required)
 
 ---
 
-## Incremental Implementation Status
+## Implementation Status
 
 | Component | Status | Notes |
 | :--- | :---: | :--- |
-| `ansible.cfg`, `.gitignore`, `requirements.yml` | **Implemented** | Hardened defaults, `host_key_checking = True`, zero external collection requirements |
-| `inventory/` (`hosts.yml`, disjoint `group_vars/`) | **Implemented** | Single multi-dimensional inventory (`servers`/`workstations`, `ubuntu24`/`26`/`debian13`, `staging`/`production`/`pilot`) |
-| `inventory/group_vars/all/authentication.yml` | **Implemented** | Isolated SSH cert auth using existing endpoint account (`test` in lab); ready for IAM swap |
-| `scripts/verify-lab-access.sh` | **Implemented** | Proves certificate-specific SSH auth (client debug + server sshd log), Python 3, `sudo`, and Ansible ping |
-| `roles/precheck/` & `playbooks/precheck.yml` | **Verified** | Read-only, `--check`-safe precheck covering OS/arch (Debian 13.x major-version match, exact Ubuntu 24.04/26.04), Python, sudo, tools, disk, APT sources, 4-file Wazuh identity state, and optional Manager `1517/TCP` |
-| `docs/CONFIGURATION-OWNERSHIP.md` | **Implemented** | Verified Wazuh 5.0.0 Manager vs. Ansible ownership matrix (prerequisite before local config role) |
+| `ansible.cfg`, `.gitignore`, `requirements.yml` | **Verified** | Hardened defaults, `host_key_checking = True`, zero external collection requirements |
+| `inventory/` (`hosts.yml`, disjoint `group_vars/`) | **Verified** | Single multi-dimensional inventory (`servers`/`workstations`, `ubuntu24`/`26`/`debian13`, `staging`/`production`/`pilot`) |
+| `inventory/group_vars/all/authentication.yml` | **Verified** | Isolated SSH cert auth using existing endpoint account (`test` in lab); ready for IAM swap |
+| `scripts/verify-lab-access.sh` | **Verified** | Proves certificate-specific SSH auth (client debug + server sshd log), Python 3, `sudo`, and Ansible ping |
+| `roles/precheck/` & `playbooks/precheck.yml` | **Verified** | Read-only, `--check`-safe precheck covering OS/arch (Debian 13.x major-version match, exact Ubuntu 24.04/26.04), Python, sudo, tools, disk, existing APT sources, 4-file Wazuh identity state, and optional Manager `1517/TCP` |
+| `docs/CONFIGURATION-OWNERSHIP.md` | **Verified** | Wazuh 5.0.0 Manager vs. Ansible ownership matrix, documented (unimplemented) local-config gaps, and planned external tools roadmap |
 | `playbooks/install.yml` (`wazuh_install`, `wazuh_enrollment`) | **Verified** | Offline DEB transfer + official `v5.0.0` `_gpgbuilder` signature verifier + token-driven `--token-file` enrollment (token = single source of truth); verified on Ubuntu 24.04, Ubuntu 26.04, and Debian 13.x |
 | `playbooks/validate.yml` (`wazuh_validation`) | **Verified** | Strictly read-only 5-layer validation (package, identity, service/daemons, config/drift, 4-stage telemetry with bounded daily rotated `.log.gz` recovery) distinguishing `passed`, `failed`, `disabled`, `not_applicable`, and `unavailable` |
-| `tests/` (`test_*.py`, `tests/integration/`) | **Verified** | 48 Python unit tests (`test_shared_primitives.py`, `test_feature_manager.py`, `test_config_engine.py`, `test_wazuh_local_config.py`, `test_os_detection.py`, `test_wazuh_validation.py`) + 4 real Ansible integration suites covering Slices 1–5A |
-| `configurations/` & `roles/soc5_config_engine/` | **Verified** | Generic, reusable declarative XML/KV configuration engine (`soc5.config/v1` + `soc5.policy/v1`) with cross-step transaction lease locking, concurrency detection, overlap detection, canonical path enforcement, SHA-256 backups, and verified rollback |
-| `playbooks/configure.yml` (`wazuh_local_config`) | **Verified (Merged)** | Final 3-host idempotency, isolated staged validation (`unshare -m` `wazuh-modulesd -t` + 4 `-c` daemons), Core Validation (Layers 1–4), and APT-only dry-run accepted on Ubuntu 24.04, Ubuntu 26.04, and Debian 13.8 (commit `0368075`). APT protection remains `unmanaged` by default; rollback recovery is verified in **simulated** tests only; **WPK+APT compatibility testing remains outstanding** (`docs/DECLARATIVE-CONFIG-ENGINE.md`) |
-| `lib/soc5_state_store.py`, `roles/soc5_{pkg,artifact,service,feature}_manager/` & `playbooks/features.yml` | **Verified (Slice 5A — Merged)** | Fleet-accepted on commit `c15efd5` (all 11 commands, 48/48 unit tests, all 4 integration suites, 3 live endpoints passed all 5 Wazuh layers: 55 passed / 6 disabled / 2 N/A / 0 failed / 0 unavailable, zero stale leases). Remaining Slice 5A limitations: integration suite uses mocked pkg/systemd backends and live run was empty-selection validation (`docs/SLICE5-FEATURE-LIFECYCLE.md`) |
-| `playbooks/tools.yml` | Planned (Slice 6) | Modular external tool roles (Auditd rule suites, YARA, ClamAV, and **Rustinel** preserving official Wazuh Sigma & CTI/IOC detection) reusing Slice 5A shared primitives + existing Nexus APT |
-| `playbooks/site.yml` | Planned | End-to-end orchestration playbook composing the modular lifecycle playbooks |
+| `configurations/`, `roles/soc5_config_engine/` & `playbooks/configure.yml` (`wazuh_local_config`) | **Verified** | Scoped endpoint-local Wazuh configuration catalog (`soc5.config/v1` + `wazuh-5.0-guardrails.yml`) with independent unit selection (`soc5_config_select`), isolated mount-namespace `wazuh-modulesd -t` + 4 `-c` daemon staged validation, full-lifecycle transaction leases, Core Validation (Layers 1–4), and verified rollback. Accepted on Ubuntu 24.04, Ubuntu 26.04, and Debian 13.8 (commit `0368075`). APT protection remains `unmanaged` by default; rollback recovery is verified in **simulated** tests only; **WPK+APT compatibility testing remains outstanding** (`docs/DECLARATIVE-CONFIG-ENGINE.md`) |
+| `tests/` (`test_*.py`, `tests/integration/`) | **Verified** | 37 Python unit tests (`test_os_detection.py`, `test_wazuh_validation.py`, `test_config_engine.py`, `test_wazuh_local_config.py`) + 3 real Ansible integration suites covering Slices 1–4 |
+| `playbooks/tools.yml` & `playbooks/scripts.yml` | Planned | Small, independent native Ansible roles (`apt`, `copy`, `template`, `systemd`) implemented only when required: Auditd, Docker Listener prereqs, YARA, ClamAV, **Rustinel** (preserving official Wazuh Sigma & CTI/IOC detection), and custom scripts/systemd timers. Never auto-removes shared packages or stops externally managed services |
+| `playbooks/site.yml` | Planned | Thin orchestration playbook composing the core lifecycle playbooks |
 
 ---
 
-## Target Playbook Layout
+## Playbook Layout & Independent Component Targeting
 
 ```text
 playbooks/
-├── site.yml          # [PLANNED] Full orchestrated lifecycle
 ├── precheck.yml      # [VERIFIED] Read-only endpoint & identity precheck
 ├── install.yml       # [VERIFIED] Offline verified DEB install + token-driven enrollment
-├── configure.yml     # [VERIFIED] Declarative local configuration lifecycle (WPK+APT compat pending)
-├── features.yml      # [SLICE 5A] Generic local feature & custom script lifecycle (5B/5C catalogs pending)
-├── tools.yml         # [PLANNED] Modular external tool add/update/remove (Slice 6)
-└── validate.yml      # [VERIFIED] Read-only 5-layer post-change & drift validation
+├── configure.yml     # [VERIFIED] Endpoint-local Wazuh configuration lifecycle (WPK+APT compat pending)
+├── validate.yml      # [VERIFIED] Read-only 5-layer post-change & drift validation
+├── tools.yml         # [PLANNED] Independent native Ansible external tool roles (incl. Rustinel)
+├── scripts.yml       # [PLANNED] Independent native Ansible custom scripts & systemd timers
+└── site.yml          # [PLANNED] End-to-end core orchestration
 ```
+
+> **Tagging Discipline (Ansible OR Semantics):** Never combine component and operation tags such as `--tags rustinel,update` for exclusive actions — Ansible evaluates comma-separated tags with **OR** logic, which would trigger `update` tasks across other components. Future tool/script roles must use **component-specific operation tags** (e.g., `--tags rustinel_install`, `--tags rustinel_configure`, `--tags rustinel_update`) or dedicated component playbooks.
+
+> **Archive Note:** Earlier Slice 5B work was archived before returning to minimal Ansible scope at Git tag `archive/slice-5b-fim-docker-prereqs`.
 
 ---
 
@@ -137,7 +139,6 @@ python3 -m unittest discover -s tests -v
 ansible-playbook -i tests/integration/inventory.yml tests/integration/test_os_detection.yml
 ansible-playbook -i tests/integration/inventory.yml tests/integration/test_wazuh_validation.yml
 ansible-playbook -i tests/integration/inventory.yml tests/integration/test_wazuh_local_config.yml
-ansible-playbook -i tests/integration/inventory.yml tests/integration/test_features.yml
 ```
 
 ---

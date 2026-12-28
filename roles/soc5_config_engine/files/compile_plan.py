@@ -96,208 +96,12 @@ def eval_when_condition(raw_when: object, ctx: dict) -> bool:
     return bool(val)
 
 
-SUPPORTED_POLICY_REGISTRY_API = "soc5.policy_registry/v1"
-CALLER_REF_RE = __import__("re").compile(r"^(feature|script|tool):[a-z0-9][a-z0-9_-]*$")
-IMMUTABLE_FORBIDDEN_SECTIONS = frozenset(
-    {
-        "syscheck",
-        "sca",
-        "rootcheck",
-        "anti_tampering",
-        "agent-info",
-        "client",
-        "client_buffer",
-    }
-)
-FORBIDDEN_EXCEPTION_KEYS = frozenset(
-    {
-        "forbidden_sections",
-        "protected_agent_children",
-        "banned_patterns",
-        "permanent_locks",
-        "enforced_security_defaults",
-        "kv_policies",
-        "weaken_locks",
-    }
-)
-
-
-def apply_central_policy_exceptions(
-    compiled_policy: dict,
-    registry_file: str,
-    exception_ids: list[str],
-    caller_ref: str,
-    host_ctx: dict,
-) -> tuple[dict, list[dict]]:
-    """Resolve centrally approved, narrowly scoped policy exceptions from the authoritative registry.
-
-    Fail closed if:
-    - Any exception ID is unknown, not approved=true, or does not list caller_ref in allowed_callers.
-    - caller_ref is missing or malformed.
-    - Any exception attempts to modify immutable_forbidden_sections, protected_agent_children,
-      banned_patterns, permanent_locks, or enforced_security_defaults.
-    - Any exception targeting a base forbidden_section lacks narrow selector pinning.
-    """
-    if not exception_ids:
-        return compiled_policy, []
-
-    if not compiled_policy:
-        raise ValueError("Cannot apply policy exceptions without a base policy file.")
-    if not registry_file or not os.path.isfile(registry_file):
-        raise FileNotFoundError(
-            f"Central policy exception registry file not found: '{registry_file}'."
-        )
-    if not caller_ref or not CALLER_REF_RE.match(caller_ref):
-        raise ValueError(
-            f"Policy exception request requires valid caller_ref ('feature:<id>', 'script:<id>', or 'tool:<id>'); "
-            f"got '{caller_ref}'."
-        )
-
-    with open(registry_file, "r", encoding="utf-8") as fh:
-        raw_reg = yaml.safe_load(fh) or {}
-    if not isinstance(raw_reg, dict) or raw_reg.get("api_version") != SUPPORTED_POLICY_REGISTRY_API:
-        raise ValueError(
-            f"Unsupported policy exception registry api_version '{raw_reg.get('api_version') if isinstance(raw_reg, dict) else None}' "
-            f"(expected '{SUPPORTED_POLICY_REGISTRY_API}')."
-        )
-
-    reg_immutable = {
-        str(s).strip() for s in (raw_reg.get("immutable_forbidden_sections") or []) if str(s).strip()
-    }
-    immutable_sections = IMMUTABLE_FORBIDDEN_SECTIONS | reg_immutable
-    approved_map = raw_reg.get("approved_exceptions") or {}
-    if not isinstance(approved_map, dict):
-        raise ValueError("Policy exception registry 'approved_exceptions' must be a mapping.")
-
-    out_policy = copy.deepcopy(compiled_policy)
-    xml_rules = out_policy.get("xml_policies") or []
-    applied_records: list[dict] = []
-
-    for exc_id in exception_ids:
-        if exc_id not in approved_map:
-            raise ValueError(
-                f"Policy exception '{exc_id}' is not registered in central registry '{registry_file}'."
-            )
-        raw_exc = approved_map[exc_id]
-        if not isinstance(raw_exc, dict):
-            raise ValueError(f"Policy exception '{exc_id}' must be a mapping.")
-
-        for bad_key in FORBIDDEN_EXCEPTION_KEYS:
-            if bad_key in raw_exc:
-                raise ValueError(
-                    f"Policy exception '{exc_id}' illegally attempts to override immutable policy field '{bad_key}'."
-                )
-
-        if raw_exc.get("approved") is not True:
-            raise ValueError(
-                f"Policy exception '{exc_id}' is not approved (approved={raw_exc.get('approved')!r})."
-            )
-
-        allowed_callers = [str(c).strip() for c in (raw_exc.get("allowed_callers") or []) if str(c).strip()]
-        if caller_ref not in allowed_callers:
-            raise ValueError(
-                f"Caller '{caller_ref}' is not authorized to use policy exception '{exc_id}'."
-            )
-
-        exc = render_recursive(raw_exc, host_ctx)
-        target_suffix = str(exc.get("target_suffix") or "").strip()
-        canonical_path = str(exc.get("canonical_path") or "").strip()
-        scoped_paths = exc.get("allowed_scoped_paths") or []
-        if not isinstance(scoped_paths, list) or not scoped_paths:
-            raise ValueError(
-                f"Policy exception '{exc_id}' must define a non-empty 'allowed_scoped_paths' list."
-            )
-
-        matched_rule = None
-        for rule in xml_rules:
-            if canonical_path and str(rule.get("canonical_path") or "").strip() == canonical_path:
-                matched_rule = rule
-                break
-            if target_suffix and str(rule.get("target_suffix") or "").strip() == target_suffix:
-                matched_rule = rule
-                break
-        if matched_rule is None:
-            raise ValueError(
-                f"Policy exception '{exc_id}' target ({canonical_path or target_suffix}) does not match any base xml_policy."
-            )
-
-        base_forbidden = {str(s).strip() for s in (matched_rule.get("forbidden_sections") or []) if str(s).strip()}
-        protected_agent = {
-            str(s).strip() for s in (matched_rule.get("protected_agent_children") or []) if str(s).strip()
-        }
-
-        validated_scoped: list[dict] = []
-        for entry in scoped_paths:
-            if not isinstance(entry, dict):
-                raise ValueError(f"Policy exception '{exc_id}': each allowed_scoped_paths entry must be a mapping.")
-            p = str(entry.get("path") or "").strip().strip("/")
-            segs = [s for s in p.split("/") if s]
-            if len(segs) < 2:
-                raise ValueError(
-                    f"Policy exception '{exc_id}': scoped path '{p}' must be at least '<root>/<section>'."
-                )
-            section = segs[1]
-            if section in immutable_sections:
-                raise ValueError(
-                    f"Policy exception '{exc_id}' cannot unlock immutable Manager-owned section '<{section}>'."
-                )
-            if section == "agent" and len(segs) >= 3 and segs[2] in protected_agent:
-                raise ValueError(
-                    f"Policy exception '{exc_id}' cannot unlock protected '<agent><{segs[2]}>'."
-                )
-
-            req_attrs = dict(entry.get("required_selector_attrs") or {})
-            req_has_child = str(entry.get("required_selector_has_child") or "").strip()
-            req_child_prefix = dict(entry.get("required_child_text_prefix") or {})
-
-            if section in base_forbidden and not (req_attrs or req_has_child or req_child_prefix):
-                raise ValueError(
-                    f"Policy exception '{exc_id}' for dual-use section '<{section}>' must specify narrow selector "
-                    f"pinning (required_selector_attrs, required_selector_has_child, or required_child_text_prefix)."
-                )
-
-            validated_scoped.append(
-                {
-                    "exception_id": exc_id,
-                    "caller_ref": caller_ref,
-                    "path": p,
-                    "required_selector_attrs": {str(k): str(v) for k, v in req_attrs.items()},
-                    "required_selector_has_child": req_has_child,
-                    "required_child_text_prefix": {str(k): str(v) for k, v in req_child_prefix.items()},
-                }
-            )
-
-        matched_rule.setdefault("approved_scoped_exceptions", []).extend(validated_scoped)
-        applied_records.append(
-            {
-                "exception_id": exc_id,
-                "caller_ref": caller_ref,
-                "target": canonical_path or target_suffix,
-                "scoped_paths_count": len(validated_scoped),
-            }
-        )
-
-    return out_policy, applied_records
-
-
 def compile_catalog_plan(req: dict) -> dict:
-    if req.get("policy_exceptions") or req.get("inline_policy_exceptions"):
-        raise ValueError(
-            "Inline policy exceptions are forbidden. Reference centrally approved exception IDs "
-            "via 'policy_exception_registry_file', 'approved_policy_exception_ids', and 'caller_ref'."
-        )
-
     catalog_dir = str(req.get("catalog_dir") or "").strip()
     if not catalog_dir or not os.path.isdir(catalog_dir):
         raise FileNotFoundError(f"Configuration catalog directory not found: '{catalog_dir}'.")
 
     policy_file = str(req.get("policy_file") or "").strip()
-    policy_registry_file = str(req.get("policy_exception_registry_file") or "").strip()
-    approved_exception_ids = [
-        str(e).strip() for e in (req.get("approved_policy_exception_ids") or []) if str(e).strip()
-    ]
-    caller_ref = str(req.get("caller_ref") or "").strip()
-
     host_ctx = dict(req.get("host_context") or {})
     overrides = dict(req.get("overrides") or {})
 
@@ -389,23 +193,13 @@ def compile_catalog_plan(req: dict) -> dict:
             raw_pol = yaml.safe_load(fh) or {}
         compiled_policy = render_recursive(raw_pol, host_ctx)
 
-    compiled_policy, applied_exceptions = apply_central_policy_exceptions(
-        compiled_policy=compiled_policy,
-        registry_file=policy_registry_file,
-        exception_ids=approved_exception_ids,
-        caller_ref=caller_ref,
-        host_ctx=host_ctx,
-    )
-
     return {
         "ok": True,
-        "applied_policy_exceptions": applied_exceptions,
         "plan": {
             "catalog": compiled_catalog,
             "selected_ids": selected_ids,
             "dependency_mode": str(req.get("dependency_mode") or "strict"),
             "policy": compiled_policy,
-            "applied_policy_exceptions": applied_exceptions,
             "allowed_roots": list(req.get("allowed_roots") or []),
             "enforce_security_locks": bool(req.get("enforce_security_locks", True)),
             "backup_root": str(req.get("backup_root") or "/var/tmp/soc5-config-backups"),

@@ -105,9 +105,6 @@
         _soc5_engine_compile_req:
           catalog_dir: "{{ soc5_config_engine_catalog_dir }}"
           policy_file: "{{ soc5_config_engine_policy_file }}"
-          policy_exception_registry_file: "{{ soc5_config_engine_policy_exception_registry_file | default('') }}"
-          approved_policy_exception_ids: "{{ soc5_config_engine_approved_policy_exception_ids | default([]) }}"
-          caller_ref: "{{ soc5_config_engine_caller_ref | default('') }}"
           selection_mode: "{{ soc5_config_engine_selection_mode | default('auto') }}"
           select: "{{ soc5_config_engine_select }}"
           select_extra: "{{ soc5_config_engine_select_extra }}"
