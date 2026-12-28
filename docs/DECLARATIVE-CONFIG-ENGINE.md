@@ -54,8 +54,8 @@ Each file under `configurations/*.yml` defines:
 2. **Automatic Overlap Detection & Canonical Path Enforcement**
    - `config_engine.py` rejects relative paths, `..` traversal, symlinked targets/parents, and targets outside `allowed_roots`.
    - Automatically detects overlapping XML paths (including ancestor/descendant prefixes) and duplicate KV keys across distinct selected units before touching disk.
-3. **Transaction Locking & Concurrent Modification Detection**
-   - Acquires an exclusive per-endpoint `fcntl.flock` lock (`wazuh_local_config_lock_file`, bounded timeout).
+3. **Full-Lifecycle Transaction Locking & Concurrent Modification Detection**
+   - Acquires an exclusive per-endpoint cross-step transaction lease (`config_engine.py --acquire-lease` backed by `fcntl.flock` + `0600` `.lease` file with owner `transaction_id` and TTL) **before apply**, keeps it continuously held across **apply → service restart → Core Validation (Layers 1–4) → verified rollback**, and releases it only in `always:` (only if owned by the active `transaction_id`).
    - Captures `(exists, sha256, mtime_ns, ino, size)` on read and re-verifies immediately before backup/write inside the lock so external concurrent edits abort safely.
 4. **Selection-Aware Core Validation (Layers 1–4) & Verified Rollback**
    - Core Validation checks only the KV options and APT pin state actually selected in the run.
@@ -70,5 +70,20 @@ Each file under `configurations/*.yml` defines:
 - **Select 1 unit (non-interference):** `-e '{"soc5_config_select": ["active-response-posture"]}'`
 - **Select N units with inventory/CLI overrides:** `soc5_config_select` + `soc5_config_overrides`
 - **Select all default baseline units:** omit `soc5_config_select` (add opt-in units via `soc5_config_select_extra`, exclude via `soc5_config_exclude`)
+- **APT-only execution (zero unrelated config changes, zero service restart):** `-e wazuh_local_config_apt_only=true -e wazuh_local_config_apt_protection_state=present` (or `absent`)
 - **Batched host/group rollout:** `--limit <host_or_group> -e soc5_configure_serial=1`
 - **Future Slices (Features, Custom Scripts, External Tools):** Reuse `roles/soc5_config_engine` directly with domain-specific catalog directories, policies, and validators without duplicating parsing, overlap detection, locking, backups, or verified rollback.
+
+---
+
+## 5. Verification Status & Retained Outstanding Requirements
+
+| Area | Verification Scope | Status |
+| :--- | :--- | :--- |
+| **Isolated staged validation** (4 `-c` daemons + private mount namespace `wazuh-modulesd -t`) | **Live lab** (Ubuntu 24.04, Ubuntu 26.04, Debian 13.8) + unit/integration | **Live verified** |
+| **Baseline deployment & 2nd-run idempotency** | **Live lab** (Ubuntu 24.04, Ubuntu 26.04, Debian 13.8) + unit/integration | **Live verified** |
+| **YAML-only extensibility, overlap/conflict rejection, unmanaged preservation** | Dev-VM unit (`test_config_engine.py`) + real Ansible integration (`test_wazuh_local_config.yml`) | **Automated verified** |
+| **Full-lifecycle transaction lease** (apply → restart → Core Validation → rollback) | Dev-VM unit + real Ansible integration (intruder blocked during restart; lease cleaned in `always:`) | **Automated verified** |
+| **APT-only execution (`wazuh_local_config_apt_only=true`)** | Dev-VM real Ansible integration (zero unrelated changes, zero restart) | **Automated verified** *(ready for optional live lab check)* |
+| **Rollback recovery (`rollback_verified_recovered` & `rollback_failed_manual_intervention_required`)** | **Simulated only** (dev-VM unit + real Ansible integration against mock fixtures) | **Simulated verified; live lab fault-injection recovery testing not yet executed** |
+| **WPK upgrade compatibility with APT upgrade protection** | Live WPK upgrade test with `/etc/apt/preferences.d/99-soc5-wazuh-agent` active | **Outstanding requirement** (`wazuh_local_config_apt_protection_state` remains `unmanaged` by default until proven in lab) |

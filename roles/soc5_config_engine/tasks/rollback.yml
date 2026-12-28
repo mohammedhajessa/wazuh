@@ -12,6 +12,9 @@
       {% if (soc5_config_engine_lock_file | default('') | trim) | length > 0 %}
       --lock-file "{{ soc5_config_engine_lock_file }}"
       {% endif %}
+      {% if (soc5_config_engine_transaction_id | default('') | trim) | length > 0 %}
+      --transaction-id "{{ soc5_config_engine_transaction_id }}"
+      {% endif %}
     executable: "{{ ansible_facts['python']['executable'] }}"
   become: "{{ soc5_config_engine_become | default(true) | bool }}"
   failed_when: false

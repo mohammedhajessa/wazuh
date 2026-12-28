@@ -11,6 +11,8 @@ soc5_config_engine_catalog_dir: "{{ playbook_dir }}/../configurations"
 soc5_config_engine_policy_file: ""
 
 # Explicit selection of unit IDs (empty list = use enabled_by_default units + extra - exclude)
+# selection_mode: auto (default) | default | explicit | none (selects zero generic units)
+soc5_config_engine_selection_mode: "auto"
 soc5_config_engine_select: []
 soc5_config_engine_select_extra: []
 soc5_config_engine_exclude: []
@@ -41,6 +43,8 @@ soc5_config_engine_staged_validator: {}
 soc5_config_engine_backup_root: "/var/tmp/soc5-config-backups"
 soc5_config_engine_lock_file: "/var/lock/soc5-config-engine.lock"
 soc5_config_engine_lock_timeout_seconds: 30
+soc5_config_engine_lease_ttl_seconds: 600
+soc5_config_engine_transaction_id: ""
 
 # Display unified diffs on changes
 soc5_config_engine_show_diff: true

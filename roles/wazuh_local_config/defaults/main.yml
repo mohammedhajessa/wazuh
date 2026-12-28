@@ -41,14 +41,17 @@ wazuh_local_config_wpk_ca_migration_mode: "auto"
 # Specialized operation 2: Opt-in APT upgrade protection pin for wazuh-agent
 # Values: unmanaged (default) | present | absent
 # Participates in the same transaction backup/rollback when enabled; NEVER restarts wazuh-agent.
+# Set wazuh_local_config_apt_only=true to apply/remove ONLY the APT pin with ZERO unrelated config changes.
+wazuh_local_config_apt_only: false
 wazuh_local_config_apt_protection_state: "unmanaged"
 wazuh_local_config_apt_pin_path: "/etc/apt/preferences.d/99-soc5-wazuh-agent"
 wazuh_local_config_apt_pin_priority: -1
 
-# Transaction locking, backups, service lifecycle, Core Validation, and verified rollback
+# Transaction locking (spans apply -> restart -> Core Validation -> rollback), backups, service lifecycle, Core Validation
 wazuh_local_config_backup_root: "{{ wazuh_agent_base_dir }}/backup/soc5-local-config"
 wazuh_local_config_lock_file: "/var/lock/soc5-config-engine.lock"
 wazuh_local_config_lock_timeout_seconds: 30
+wazuh_local_config_lease_ttl_seconds: 600
 wazuh_local_config_service_name: "wazuh-agent"
 wazuh_local_config_manage_service: true
 wazuh_local_config_allow_unenrolled_restart: false

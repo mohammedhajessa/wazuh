@@ -25,9 +25,10 @@
 #   ansible-playbook playbooks/configure.yml --limit staging -e soc5_configure_serial=1 \
 #     -e '{"soc5_config_select": ["active-response-posture", "agent-labels"], "soc5_config_overrides": {"agent-labels": {"state": "present", "items": [{"key": "env", "value": "staging"}]}}}'
 #
-#   # Opt-in APT upgrade protection pin ONLY (never restarts wazuh-agent):
+#   # Opt-in APT upgrade protection pin ONLY (ZERO unrelated config changes, NEVER restarts wazuh-agent):
 #   ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 --tags configure \
-#     -e '{"soc5_config_select": [], "soc5_config_exclude": ["active-response-posture", "agent-upgrade-wpk", "local-internal-options-baseline"], "wazuh_local_config_wpk_ca_migration_mode": "never", "wazuh_local_config_apt_protection_state": "present"}'
+#     -e wazuh_local_config_apt_only=true \
+#     -e wazuh_local_config_apt_protection_state=present
 
 - name: SOC5 | Wazuh 5.0.0 Declarative Local Configuration Lifecycle
   hosts: all

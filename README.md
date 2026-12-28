@@ -21,9 +21,9 @@ Single-tree Ansible automation project for installing, enrolling, configuring, u
 | `docs/CONFIGURATION-OWNERSHIP.md` | **Implemented** | Verified Wazuh 5.0.0 Manager vs. Ansible ownership matrix (prerequisite before local config role) |
 | `playbooks/install.yml` (`wazuh_install`, `wazuh_enrollment`) | **Verified** | Offline DEB transfer + official `v5.0.0` `_gpgbuilder` signature verifier + token-driven `--token-file` enrollment (token = single source of truth); verified on Ubuntu 24.04, Ubuntu 26.04, and Debian 13.x |
 | `playbooks/validate.yml` (`wazuh_validation`) | **Verified** | Strictly read-only 5-layer validation (package, identity, service/daemons, config/drift, 4-stage telemetry with bounded daily rotated `.log.gz` recovery) distinguishing `passed`, `failed`, `disabled`, `not_applicable`, and `unavailable` |
-| `tests/` (`test_*.py`, `tests/integration/`) | **Verified** | 36 Python unit tests (`test_config_engine.py`, `test_wazuh_local_config.py`, `test_os_detection.py`, `test_wazuh_validation.py`) + 3 real Ansible integration suites covering YAML-only extensibility, isolated mount-namespace `wazuh-modulesd` validation, overlap detection, locking, concurrency checks, selection-aware Core Validation, and verified rollback |
-| `configurations/` & `roles/soc5_config_engine/` | **Implemented** *(pending lab acceptance)* | Generic, reusable declarative XML/KV configuration engine (`soc5.config/v1` + `soc5.policy/v1`) with per-endpoint `flock`, concurrency detection, overlap detection, canonical path enforcement, SHA-256 backups, and verified rollback (reusable by future Features, Scripts, and Tools) |
-| `playbooks/configure.yml` (`wazuh_local_config`) | **Implemented** *(pending lab acceptance)* | Thin Wazuh 5.0.0 coordinator with independent 1/N/all unit selection, separate specialized WPK CA migration (preserving custom CA stores) & opt-in APT pin in the same transaction, fail-closed private-mount-namespace `wazuh-modulesd` staged validation, selection-aware Core Validation (Layers 1–4), and verified rollback (`docs/DECLARATIVE-CONFIG-ENGINE.md`) |
+| `tests/` (`test_*.py`, `tests/integration/`) | **Verified** | 37 Python unit tests (`test_config_engine.py`, `test_wazuh_local_config.py`, `test_os_detection.py`, `test_wazuh_validation.py`) + 3 real Ansible integration suites covering Slices 1–4 (YAML-only extensibility, isolated mount-namespace `wazuh-modulesd` validation, overlap/conflict rejection, full-lifecycle transaction lease, APT-only isolation, selection-aware Core Validation, and simulated verified rollback) |
+| `configurations/` & `roles/soc5_config_engine/` | **Verified (Live Deploy)** | Generic, reusable declarative XML/KV configuration engine (`soc5.config/v1` + `soc5.policy/v1`) with cross-step transaction lease locking, concurrency detection, overlap detection, canonical path enforcement, SHA-256 backups, and verified rollback |
+| `playbooks/configure.yml` (`wazuh_local_config`) | **Verified (Live Deploy & Idempotency)** | Live isolated staged validation (`unshare -m` `wazuh-modulesd -t` + 4 `-c` daemons), baseline deployment, and 2nd-run idempotency passed on Ubuntu 24.04, Ubuntu 26.04, and Debian 13.8. Rollback recovery verified in **simulated** tests only (live fault-injection recovery not yet run); **WPK compatibility testing with APT pin remains outstanding** (`docs/DECLARATIVE-CONFIG-ENGINE.md`) |
 | `playbooks/features.yml` | Planned | Modular optional agent-side feature roles (reusing `soc5_config_engine`) |
 | `playbooks/tools.yml` | Planned | Modular external tool roles (reusing `soc5_config_engine` + existing Nexus APT) |
 | `playbooks/site.yml` | Planned | End-to-end orchestration playbook composing the modular lifecycle playbooks |
@@ -37,7 +37,7 @@ playbooks/
 ├── site.yml          # [PLANNED] Full orchestrated lifecycle
 ├── precheck.yml      # [VERIFIED] Read-only endpoint & identity precheck
 ├── install.yml       # [VERIFIED] Offline verified DEB install + token-driven enrollment
-├── configure.yml     # [IMPLEMENTED] Declarative local configuration lifecycle (pending lab acceptance)
+├── configure.yml     # [VERIFIED] Declarative local configuration lifecycle (WPK+APT compat pending)
 ├── features.yml      # [PLANNED] Modular local feature add/update/remove
 ├── tools.yml         # [PLANNED] Modular external tool add/update/remove
 └── validate.yml      # [VERIFIED] Read-only 5-layer post-change & drift validation
@@ -91,7 +91,7 @@ ansible-playbook playbooks/install.yml --limit lab-ubuntu26-01 \
 
 ### 5. Apply Declarative Local Configuration (`configurations/*.yml` + `soc5_config_engine`)
 
-See `docs/DECLARATIVE-CONFIG-ENGINE.md` for full schema, policy guardrails, isolated mount-namespace `wazuh-modulesd` staged validation, and verified rollback semantics:
+See `docs/DECLARATIVE-CONFIG-ENGINE.md` for full schema, policy guardrails, isolated mount-namespace `wazuh-modulesd` staged validation, full-lifecycle transaction locking, and verified rollback semantics:
 
 ```bash
 # Dry-run with unified diff & fail-closed isolated staged validation (zero writes, zero restart)
@@ -100,6 +100,10 @@ ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 --check --diff
 # Apply a SINGLE independent unit (zero modification to unrelated configs)
 ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 \
   -e '{"soc5_config_select": ["active-response-posture"]}'
+
+# Apply APT upgrade protection pin ONLY (zero unrelated config changes, zero service restart)
+ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 --tags configure \
+  -e wazuh_local_config_apt_only=true -e wazuh_local_config_apt_protection_state=present
 
 # Apply all approved baseline units (+ unified WPK legacy CA migration) on one endpoint
 ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01

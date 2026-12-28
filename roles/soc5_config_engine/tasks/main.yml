@@ -105,6 +105,7 @@
         _soc5_engine_compile_req:
           catalog_dir: "{{ soc5_config_engine_catalog_dir }}"
           policy_file: "{{ soc5_config_engine_policy_file }}"
+          selection_mode: "{{ soc5_config_engine_selection_mode | default('auto') }}"
           select: "{{ soc5_config_engine_select }}"
           select_extra: "{{ soc5_config_engine_select_extra }}"
           exclude: "{{ soc5_config_engine_exclude }}"
@@ -115,6 +116,7 @@
           backup_root: "{{ soc5_config_engine_backup_root }}"
           lock_file: "{{ soc5_config_engine_lock_file }}"
           lock_timeout_seconds: "{{ soc5_config_engine_lock_timeout_seconds | float }}"
+          transaction_id: "{{ soc5_config_engine_transaction_id | default('') }}"
           always_validate_staged: "{{ soc5_config_engine_always_validate_staged | default(false) | bool }}"
           pre_transforms: "{{ _soc5_engine_staged_pre_transforms }}"
           staged_validator: "{{ _soc5_engine_staged_validator }}"

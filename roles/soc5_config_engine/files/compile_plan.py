@@ -108,6 +108,9 @@ def compile_catalog_plan(req: dict) -> dict:
     explicit_select = [str(s).strip() for s in (req.get("select") or []) if str(s).strip()]
     select_extra = [str(s).strip() for s in (req.get("select_extra") or []) if str(s).strip()]
     exclude = {str(s).strip() for s in (req.get("exclude") or []) if str(s).strip()}
+    selection_mode = str(req.get("selection_mode") or "auto").strip().lower()
+    if selection_mode not in ("auto", "default", "explicit", "none"):
+        raise ValueError(f"Invalid selection_mode '{selection_mode}' (expected auto|default|explicit|none).")
 
     raw_units: dict[str, dict] = {}
     yaml_files = sorted(glob.glob(os.path.join(catalog_dir, "*.yml")) + glob.glob(os.path.join(catalog_dir, "*.yaml")))
@@ -126,8 +129,10 @@ def compile_catalog_plan(req: dict) -> dict:
         doc["_source_file"] = os.path.basename(path)
         raw_units[uid] = doc
 
-    # Determine selected IDs before rendering (respecting explicit_select vs default+extra-exclude)
-    if explicit_select:
+    # Determine selected IDs before rendering (respecting explicit_select, selection_mode=none, or default+extra-exclude)
+    if selection_mode == "none" or explicit_select == ["none"]:
+        selected_ids: list[str] = []
+    elif explicit_select or selection_mode == "explicit":
         selected_ids = [uid for uid in explicit_select if uid not in exclude]
     else:
         selected_ids = [
@@ -200,6 +205,7 @@ def compile_catalog_plan(req: dict) -> dict:
             "backup_root": str(req.get("backup_root") or "/var/tmp/soc5-config-backups"),
             "lock_file": str(req.get("lock_file") or ""),
             "lock_timeout_seconds": float(req.get("lock_timeout_seconds", 30.0)),
+            "transaction_id": req.get("transaction_id"),
             "always_validate_staged": bool(req.get("always_validate_staged", False)),
             "pre_transforms": list(req.get("pre_transforms") or []),
             "staged_validator": dict(req.get("staged_validator") or {}),

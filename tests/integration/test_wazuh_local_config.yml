@@ -483,6 +483,242 @@
                 that:
                   - wazuh_local_config_identity_state == 'inconsistent_identity'
 
+        # ---------------------------------------------------------------------
+        # Scenario 9: APT-only execution (`wazuh_local_config_apt_only=true`)
+        #             ZERO unrelated config changes, ZERO service restart
+        # ---------------------------------------------------------------------
+        - name: Integration | Stage Scenario 9 fixture (APT-only isolation test)
+          ansible.builtin.command:
+            argv: ["{{ ansible_playbook_python }}", "{{ stage_helper }}", "--root", "{{ lc_tmp.path }}/s9"]
+          register: s9_raw
+          changed_when: false
+
+        - name: Integration | Parse Scenario 9 fixture paths
+          ansible.builtin.set_fact:
+            s9: "{{ s9_raw.stdout | from_json }}"
+            s9_restart_log: "{{ lc_tmp.path }}/s9/restarts.log"
+
+        - name: Integration | Stat ossec.conf & local_internal_options.conf before APT-only run
+          ansible.builtin.stat:
+            path: "{{ item }}"
+            checksum_algorithm: sha256
+          loop:
+            - "{{ s9.base_dir }}/etc/ossec.conf"
+            - "{{ s9.base_dir }}/etc/local_internal_options.conf"
+          register: s9_before
+
+        - name: Integration | Run APT-only mode (present) — zero Wazuh XML/KV touches
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ s9.base_dir }}"
+            wazuh_agent_identity_files: "{{ s9.identity_files }}"
+            wazuh_agent_state_file: "{{ s9.state_file }}"
+            wazuh_local_config_apt_only: true
+            wazuh_local_config_apt_protection_state: "present"
+            wazuh_local_config_apt_pin_path: "{{ s9.apt_pin_path }}"
+            wazuh_local_config_lock_file: "{{ lc_tmp.path }}/s9/engine.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_use_validation_role: false
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "echo restarted >> {{ s9_restart_log }}"
+
+        - name: Integration | Stat ossec.conf, local_internal_options.conf, and APT pin after APT-only run
+          ansible.builtin.stat:
+            path: "{{ item }}"
+            checksum_algorithm: sha256
+          loop:
+            - "{{ s9.base_dir }}/etc/ossec.conf"
+            - "{{ s9.base_dir }}/etc/local_internal_options.conf"
+            - "{{ s9.apt_pin_path }}"
+          register: s9_after
+
+        - name: Integration | Assert APT-only mode created pin with ZERO unrelated changes and ZERO restart
+          ansible.builtin.assert:
+            that:
+              - wazuh_local_config_summary.apt_only | bool
+              - wazuh_local_config_summary.selected_units == []
+              - wazuh_local_config_summary.applied_pre_transforms == ['apt_protection']
+              - wazuh_local_config_summary.config_changed | bool
+              - not (wazuh_local_config_summary.service_restarted | bool)
+              - s9_after.results[0].stat.checksum == s9_before.results[0].stat.checksum
+              - s9_after.results[1].stat.checksum == s9_before.results[1].stat.checksum
+              - s9_after.results[2].stat.exists | bool
+
+        # ---------------------------------------------------------------------
+        # Scenario 10: Full-lifecycle transaction lease held during restart & Core Validation
+        #              (blocks concurrent transaction attempt during restart, released in always:)
+        # ---------------------------------------------------------------------
+        - name: Integration | Stage Scenario 10 fixture (full-lifecycle lease contention check)
+          ansible.builtin.command:
+            argv: ["{{ ansible_playbook_python }}", "{{ stage_helper }}", "--root", "{{ lc_tmp.path }}/s10"]
+          register: s10_raw
+          changed_when: false
+
+        - name: Integration | Parse Scenario 10 fixture paths
+          ansible.builtin.set_fact:
+            s10: "{{ s10_raw.stdout | from_json }}"
+            s10_engine_script: "{{ playbook_dir }}/../../roles/soc5_config_engine/files/config_engine.py"
+
+        - name: Integration | Prove concurrent transaction is BLOCKED during service restart hook
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ s10.base_dir }}"
+            wazuh_agent_identity_files: "{{ s10.identity_files }}"
+            wazuh_agent_state_file: "{{ s10.state_file }}"
+            soc5_config_select: ["active-response-posture"]
+            wazuh_local_config_wpk_ca_migration_mode: "never"
+            wazuh_local_config_lock_file: "{{ lc_tmp.path }}/s10/engine.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_use_validation_role: false
+            wazuh_local_config_run_core_validation: false
+            # During restart, lease MUST be held so intruder fails non-zero; shell returns 0 iff intruder was blocked!
+            wazuh_local_config_service_restart_command: >-
+              ! {{ ansible_playbook_python }} {{ s10_engine_script }}
+              --acquire-lease {{ lc_tmp.path }}/s10/engine.lock
+              --transaction-id concurrent-intruder
+              --lock-timeout 0.2 >/dev/null 2>&1
+
+        - name: Integration | Verify transaction lease file was cleanly released in always
+          ansible.builtin.stat:
+            path: "{{ lc_tmp.path }}/s10/engine.lock.lease"
+          register: s10_lease_after
+
+        - name: Integration | Assert transaction lease was released after completion
+          ansible.builtin.assert:
+            that:
+              - not (s10_lease_after.stat.exists | bool)
+
+        # ---------------------------------------------------------------------
+        # Scenario 11: YAML-only extensibility (new YAML unit in temp catalog, zero Python changes)
+        # ---------------------------------------------------------------------
+        - name: Integration | Stage Scenario 11 fixture + custom YAML-only catalog
+          ansible.builtin.command:
+            argv: ["{{ ansible_playbook_python }}", "{{ stage_helper }}", "--root", "{{ lc_tmp.path }}/s11"]
+          register: s11_raw
+          changed_when: false
+
+        - name: Integration | Parse Scenario 11 fixture and create brand-new YAML unit (no Python edits)
+          ansible.builtin.set_fact:
+            s11: "{{ s11_raw.stdout | from_json }}"
+            s11_catalog: "{{ lc_tmp.path }}/s11/custom_catalog"
+
+        - name: Integration | Create temporary custom YAML catalog directory
+          ansible.builtin.file:
+            path: "{{ s11_catalog }}"
+            state: directory
+            mode: "0755"
+
+        - name: Integration | Write brand-new permitted YAML unit (custom-syscheck-sleep.yml)
+          ansible.builtin.copy:
+            dest: "{{ s11_catalog }}/custom-syscheck-sleep.yml"
+            mode: "0644"
+            content: |
+              api_version: soc5.config/v1
+              id: custom-syscheck-sleep
+              description: New YAML-only KV unit added with zero Python edits
+              domain: wazuh_local_config
+              enabled_by_default: true
+              restart_required: true
+              target:
+                path: "{{ '{{' }} wazuh_agent_base_dir {{ '}}' }}/etc/local_internal_options.conf"
+                format: kv
+                create_if_missing: true
+              parameters:
+                sleep_seconds: "3"
+              operations:
+                - op: kv_set
+                  key: syscheck.sleep
+                  value: "{{ '{{' }} parameters.sleep_seconds {{ '}}' }}"
+                  value_type: positive_int
+
+        - name: Integration | Apply brand-new YAML-only unit via roles/wazuh_local_config without Python edits
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ s11.base_dir }}"
+            wazuh_agent_identity_files: "{{ s11.identity_files }}"
+            wazuh_agent_state_file: "{{ s11.state_file }}"
+            wazuh_local_config_catalog_dir: "{{ s11_catalog }}"
+            wazuh_local_config_wpk_ca_migration_mode: "never"
+            wazuh_local_config_lock_file: "{{ lc_tmp.path }}/s11/engine.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_use_validation_role: false
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+
+        - name: Integration | Verify new YAML-only key written AND existing unmanaged agent.debug=1 preserved
+          ansible.builtin.slurp:
+            src: "{{ s11.base_dir }}/etc/local_internal_options.conf"
+          register: s11_lio_slurp
+
+        - name: Integration | Assert YAML-only unit applied and unmanaged comment/key preserved
+          ansible.builtin.assert:
+            that:
+              - "'syscheck.sleep=3' in (s11_lio_slurp.content | b64decode)"
+              - "'# Existing operator comment' in (s11_lio_slurp.content | b64decode)"
+              - "'agent.debug=1' in (s11_lio_slurp.content | b64decode)"
+
+        # ---------------------------------------------------------------------
+        # Scenario 12: Automatic operation overlap detection fails fast (zero writes)
+        # ---------------------------------------------------------------------
+        - name: Integration | Add overlapping KV unit targeting the same key syscheck.sleep
+          ansible.builtin.copy:
+            dest: "{{ s11_catalog }}/overlapping-syscheck-sleep.yml"
+            mode: "0644"
+            content: |
+              api_version: soc5.config/v1
+              id: overlapping-syscheck-sleep
+              description: Deliberately overlaps custom-syscheck-sleep on syscheck.sleep
+              domain: wazuh_local_config
+              enabled_by_default: true
+              restart_required: true
+              target:
+                path: "{{ '{{' }} wazuh_agent_base_dir {{ '}}' }}/etc/local_internal_options.conf"
+                format: kv
+                create_if_missing: true
+              operations:
+                - op: kv_set
+                  key: syscheck.sleep
+                  value: "9"
+                  value_type: positive_int
+
+        - name: Integration | Verify overlapping units fail fast through real Ansible run
+          block:
+            - name: Integration | Attempt applying two overlapping units together
+              ansible.builtin.include_role:
+                name: wazuh_local_config
+              vars:
+                wazuh_agent_base_dir: "{{ s11.base_dir }}"
+                wazuh_agent_identity_files: "{{ s11.identity_files }}"
+                wazuh_agent_state_file: "{{ s11.state_file }}"
+                wazuh_local_config_catalog_dir: "{{ s11_catalog }}"
+                wazuh_local_config_wpk_ca_migration_mode: "never"
+                wazuh_local_config_lock_file: "{{ lc_tmp.path }}/s11/engine.lock"
+                wazuh_local_config_become: false
+                wazuh_local_config_skip_dpkg_check: true
+                wazuh_local_config_use_validation_role: false
+                wazuh_local_config_run_core_validation: false
+                wazuh_local_config_service_restart_command: "true"
+            - name: Integration | Fail test if overlapping units were not rejected
+              ansible.builtin.fail:
+                msg: "Expected overlapping KV units to fail fast!"
+          rescue:
+            - name: Integration | Assert overlap error surfaced cleanly and lease released
+              ansible.builtin.stat:
+                path: "{{ lc_tmp.path }}/s11/engine.lock.lease"
+              register: s11_lease_after
+
+            - name: Integration | Verify lease cleaned up after overlap rejection
+              ansible.builtin.assert:
+                that:
+                  - "'Overlapping KV' in (ansible_failed_result.msg | default(''))"
+                  - not (s11_lease_after.stat.exists | bool)
+
       always:
         - name: Integration | Clean up isolated temporary workspace
           ansible.builtin.file:

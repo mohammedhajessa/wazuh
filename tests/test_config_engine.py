@@ -378,6 +378,65 @@ class TestGenericDeclarativeEngine(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Concurrent modification detected"):
             CE.assert_unchanged_fingerprint(kv_file, fp)
 
+    def test_transaction_lease_spans_apply_restart_validation_and_rollback(self):
+        """Transaction lease acquired before apply stays held through restart, Core Validation, and rollback."""
+        kv_file = self._write(os.path.join(self.etc, "opts.conf"), "orig.key=1\n", mode=0o640)
+        plan_a = {
+            "catalog": {
+                "u1": {
+                    "api_version": "soc5.config/v1",
+                    "id": "u1",
+                    "target": {"path": kv_file, "format": "kv"},
+                    "operations": [{"op": "kv_set", "key": "new.key", "value": "2"}],
+                }
+            },
+            "selected_ids": ["u1"],
+            "allowed_roots": [self.etc],
+            "backup_root": self.backup_root,
+            "lock_file": self.lock_file,
+            "lock_timeout_seconds": 0.2,
+            "transaction_id": "tx-A",
+        }
+        plan_b = dict(plan_a, transaction_id="tx-B")
+
+        # Acquire cross-step lease for tx-A
+        acq = CE.acquire_transaction_lease(self.lock_file, "tx-A", ttl_seconds=60, timeout_seconds=1.0)
+        self.assertTrue(acq["acquired"])
+        self.assertTrue(os.path.isfile(acq["lease_file"]))
+
+        # Apply succeeds under tx-A while lease remains held for restart & Core Validation
+        applied = CE.execute_transaction(plan_a, check_mode=False)
+        self.assertTrue(applied["ok"])
+        self.assertTrue(os.path.isfile(acq["lease_file"]))
+
+        # During simulated restart & Core Validation, concurrent tx-B MUST be blocked!
+        with self.assertRaisesRegex(TimeoutError, "held by active transaction 'tx-A'"):
+            CE.execute_transaction(plan_b, check_mode=False)
+        with self.assertRaisesRegex(TimeoutError, "held by active transaction 'tx-A'"):
+            CE.acquire_transaction_lease(self.lock_file, "tx-B", ttl_seconds=60, timeout_seconds=0.2)
+
+        # Verified rollback succeeds under tx-A while lease is still held (still blocking tx-B)
+        rb = CE.verified_rollback(
+            applied["backup_dir"],
+            lock_file=self.lock_file,
+            lock_timeout=0.5,
+            transaction_id="tx-A",
+        )
+        self.assertTrue(rb["ok"])
+        self.assertTrue(rb["files_verified"])
+        self.assertTrue(os.path.isfile(acq["lease_file"]))
+
+        # Release by wrong owner does NOT release tx-A's lease; release by tx-A succeeds cleanly
+        with self.assertRaises(TimeoutError):
+            CE.release_transaction_lease(self.lock_file, "tx-B", timeout_seconds=0.2)
+        rel = CE.release_transaction_lease(self.lock_file, "tx-A", timeout_seconds=1.0)
+        self.assertTrue(rel["released"])
+        self.assertFalse(os.path.exists(acq["lease_file"]))
+
+        # After release, tx-B can now execute cleanly
+        res_b = CE.execute_transaction(plan_b, check_mode=False)
+        self.assertTrue(res_b["ok"])
+
     def test_complete_file_and_metadata_verified_rollback(self):
         orig_text = "# Original\nkeep.me=1\n"
         kv_file = self._write(os.path.join(self.etc, "opts.conf"), orig_text, mode=0o640)

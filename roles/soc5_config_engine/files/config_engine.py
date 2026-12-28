@@ -88,36 +88,75 @@ def sha256_file(path: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Per-endpoint exclusive transaction lock
+# Per-endpoint exclusive transaction lock (flock + cross-step lease)
 # ---------------------------------------------------------------------------
 
 
-class TransactionLock:
-    """Exclusive per-endpoint flock with bounded timeout."""
+def _lease_path_for(lock_path: str) -> str:
+    return f"{lock_path}.lease"
 
-    def __init__(self, lock_path: str, timeout_seconds: float = 30.0):
+
+def _read_active_lease(lease_path: str, now_epoch: float | None = None) -> dict | None:
+    if not os.path.isfile(lease_path):
+        return None
+    try:
+        with open(lease_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict) or not data.get("transaction_id"):
+            return None
+        now = time.time() if now_epoch is None else now_epoch
+        expires = float(data.get("expires_epoch", 0))
+        if expires > now:
+            return data
+        return None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+class TransactionLock:
+    """Exclusive per-endpoint flock respecting cross-step transaction leases."""
+
+    def __init__(self, lock_path: str, timeout_seconds: float = 30.0, transaction_id: str | None = None):
         self.lock_path = lock_path
         self.timeout_seconds = max(0.0, float(timeout_seconds))
+        self.transaction_id = (str(transaction_id).strip() or None) if transaction_id is not None else None
         self._fd: int | None = None
 
     def __enter__(self) -> "TransactionLock":
         parent = os.path.dirname(os.path.abspath(self.lock_path))
         if parent:
             os.makedirs(parent, mode=0o755, exist_ok=True)
-        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        lease_path = _lease_path_for(self.lock_path)
         deadline = time.monotonic() + self.timeout_seconds
+
         while True:
+            fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                self._fd = fd
-                return self
             except BlockingIOError:
+                os.close(fd)
                 if time.monotonic() >= deadline:
-                    os.close(fd)
                     raise TimeoutError(
                         f"Timed out after {self.timeout_seconds}s waiting for transaction lock '{self.lock_path}'."
                     )
                 time.sleep(0.1)
+                continue
+
+            active_lease = _read_active_lease(lease_path)
+            if active_lease is not None and active_lease.get("transaction_id") != self.transaction_id:
+                owner = active_lease.get("transaction_id")
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out after {self.timeout_seconds}s: endpoint transaction lock '{self.lock_path}' "
+                        f"is held by active transaction '{owner}'."
+                    )
+                time.sleep(0.1)
+                continue
+
+            self._fd = fd
+            return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
         if self._fd is not None:
@@ -126,6 +165,67 @@ class TransactionLock:
             finally:
                 os.close(self._fd)
                 self._fd = None
+
+
+def acquire_transaction_lease(
+    lock_path: str,
+    transaction_id: str,
+    ttl_seconds: float = 600.0,
+    timeout_seconds: float = 30.0,
+) -> dict:
+    """Acquire an exclusive endpoint transaction lease spanning apply -> restart -> Core Validation -> rollback."""
+    tx_id = str(transaction_id).strip()
+    if not tx_id:
+        raise ValueError("transaction_id must be non-empty.")
+    lease_path = _lease_path_for(lock_path)
+    with TransactionLock(lock_path, timeout_seconds=timeout_seconds, transaction_id=tx_id):
+        now = time.time()
+        payload = {
+            "transaction_id": tx_id,
+            "acquired_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "expires_epoch": now + max(10.0, float(ttl_seconds)),
+            "owner_pid": os.getpid(),
+        }
+        atomic_write_file(
+            lease_path,
+            json.dumps(payload, indent=2, sort_keys=True) + "\n",
+            os.geteuid(),
+            os.getegid(),
+            0o600,
+        )
+    return {
+        "ok": True,
+        "acquired": True,
+        "transaction_id": tx_id,
+        "lock_file": lock_path,
+        "lease_file": lease_path,
+    }
+
+
+def release_transaction_lease(lock_path: str, transaction_id: str, timeout_seconds: float = 30.0) -> dict:
+    """Release an endpoint transaction lease ONLY if owned by transaction_id."""
+    tx_id = str(transaction_id).strip()
+    if not tx_id:
+        raise ValueError("transaction_id must be non-empty.")
+    lease_path = _lease_path_for(lock_path)
+    released = False
+    with TransactionLock(lock_path, timeout_seconds=timeout_seconds, transaction_id=tx_id):
+        if os.path.isfile(lease_path):
+            try:
+                with open(lease_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, ValueError):
+                data = {}
+            if data.get("transaction_id") == tx_id:
+                os.unlink(lease_path)
+                released = True
+    return {
+        "ok": True,
+        "released": released,
+        "transaction_id": tx_id,
+        "lock_file": lock_path,
+        "lease_file": lease_path,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1312,6 +1412,7 @@ def execute_transaction(plan: dict, check_mode: bool) -> dict:
     backup_root = str(plan.get("backup_root") or "/var/tmp/soc5-config-backups")
     lock_file = str(plan.get("lock_file") or os.path.join(backup_root, ".soc5-config-engine.lock"))
     lock_timeout = float(plan.get("lock_timeout_seconds", 30.0))
+    transaction_id = plan.get("transaction_id")
 
     raw_catalog = plan.get("catalog") or {}
     catalog: dict[str, dict] = {}
@@ -1359,7 +1460,7 @@ def execute_transaction(plan: dict, check_mode: bool) -> dict:
             xpol = match_policy_rule(canonical_targets[unit["id"]], xml_policies)
             validate_xml_operation_against_policy(unit, xpol)
 
-    with TransactionLock(lock_file, timeout_seconds=lock_timeout):
+    with TransactionLock(lock_file, timeout_seconds=lock_timeout, transaction_id=transaction_id):
         # 1. Read every target file & capture initial concurrency fingerprints
         all_targets = sorted(target_meta_opts.keys())
         initial_fps: dict[str, dict] = {}
@@ -1573,7 +1674,12 @@ def execute_transaction(plan: dict, check_mode: bool) -> dict:
         }
 
 
-def verified_rollback(backup_dir: str, lock_file: str | None = None, lock_timeout: float = 30.0) -> dict:
+def verified_rollback(
+    backup_dir: str,
+    lock_file: str | None = None,
+    lock_timeout: float = 30.0,
+    transaction_id: str | None = None,
+) -> dict:
     """Restore all backed-up files + metadata atomically and verify SHA-256 & modes."""
     manifest_path = os.path.join(backup_dir, "manifest.json")
     if not os.path.isfile(manifest_path):
@@ -1586,7 +1692,7 @@ def verified_rollback(backup_dir: str, lock_file: str | None = None, lock_timeou
     removed: list[str] = []
     verification_errors: list[str] = []
 
-    with TransactionLock(effective_lock, timeout_seconds=lock_timeout):
+    with TransactionLock(effective_lock, timeout_seconds=lock_timeout, transaction_id=transaction_id):
         for entry in manifest.get("files") or []:
             dest = entry["path"]
             if entry.get("exists"):
@@ -1642,13 +1748,42 @@ def main() -> int:
     mode.add_argument("--plan-json", help="JSON string transaction plan.")
     mode.add_argument("--plan-file", help="Path to JSON transaction plan file.")
     mode.add_argument("--rollback", metavar="BACKUP_DIR", help="Atomically restore and verify backup manifest.")
+    mode.add_argument("--acquire-lease", metavar="LOCK_FILE", help="Acquire cross-step endpoint transaction lease.")
+    mode.add_argument("--release-lease", metavar="LOCK_FILE", help="Release cross-step endpoint transaction lease.")
     parser.add_argument("--check", action="store_true", help="Dry-run mode: validate staged configs and emit diffs only.")
     parser.add_argument("--lock-file", default=None, help="Optional lock file path for --rollback.")
+    parser.add_argument("--transaction-id", default=None, help="Transaction lease owner ID.")
+    parser.add_argument("--lease-ttl", type=float, default=600.0, help="Lease TTL in seconds.")
+    parser.add_argument("--lock-timeout", type=float, default=30.0, help="Lock acquisition timeout in seconds.")
     args = parser.parse_args()
 
     try:
+        if args.acquire_lease:
+            res = acquire_transaction_lease(
+                args.acquire_lease,
+                transaction_id=args.transaction_id or "",
+                ttl_seconds=args.lease_ttl,
+                timeout_seconds=args.lock_timeout,
+            )
+            sys.stdout.write(json.dumps(res, sort_keys=True) + "\n")
+            return 0 if res.get("ok") else 1
+
+        if args.release_lease:
+            res = release_transaction_lease(
+                args.release_lease,
+                transaction_id=args.transaction_id or "",
+                timeout_seconds=args.lock_timeout,
+            )
+            sys.stdout.write(json.dumps(res, sort_keys=True) + "\n")
+            return 0 if res.get("ok") else 1
+
         if args.rollback:
-            res = verified_rollback(args.rollback, lock_file=args.lock_file)
+            res = verified_rollback(
+                args.rollback,
+                lock_file=args.lock_file,
+                lock_timeout=args.lock_timeout,
+                transaction_id=args.transaction_id,
+            )
             sys.stdout.write(json.dumps(res, sort_keys=True) + "\n")
             return 0 if res.get("ok") else 1
 
@@ -1659,6 +1794,9 @@ def main() -> int:
         else:
             with open(args.plan_file, "r", encoding="utf-8") as fh:
                 plan = json.load(fh)
+
+        if args.transaction_id and not plan.get("transaction_id"):
+            plan["transaction_id"] = args.transaction_id
 
         res = execute_transaction(plan, check_mode=args.check)
         sys.stdout.write(json.dumps(res, sort_keys=True) + "\n")
