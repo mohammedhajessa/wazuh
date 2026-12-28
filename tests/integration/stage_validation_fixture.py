@@ -42,6 +42,7 @@ def hash_tree(root: str) -> str:
 
 def stage(root: str, sc: dict) -> dict:
     tv = load_test_helpers()
+    tz = tv.ZoneInfo("UTC") if tv.ZoneInfo is not None else tv.datetime.timezone.utc
     now = float(sc["reference_now_epoch"])
     svc = float(sc["service_start_epoch"])
     sc_dir = os.path.join(root, sc["name"])
@@ -52,28 +53,49 @@ def stage(root: str, sc: dict) -> dict:
     log_mode = sc.get("log_mode", "full")
     if log_mode == "startup_only":
         log_txt = "\n".join([
-            f"{tv.fmt_ossec_ts(svc + 1)} wazuh-agentd: INFO: Started (pid: 3001).",
-            f"{tv.fmt_ossec_ts(svc + 2)} wazuh-logcollector: INFO: Started (pid: 3002).",
-            f"{tv.fmt_ossec_ts(svc + 3)} wazuh-logcollector: INFO: Startup completed. Runtime-discovered files will be read from beginning.",
-            f"{tv.fmt_ossec_ts(svc + 4)} wazuh-syscheckd: INFO: Started (pid: 3003).",
-            f"{tv.fmt_ossec_ts(svc + 4)} wazuh-syscheckd: INFO: (6000): Starting daemon...",
-            f"{tv.fmt_ossec_ts(svc + 5)} wazuh-modulesd: INFO: Started (pid: 3004).",
-            f"{tv.fmt_ossec_ts(svc + 6)} wazuh-modulesd:sca: INFO: Module started.",
-            f"{tv.fmt_ossec_ts(svc + 7)} wazuh-modulesd:syscollector: INFO: Module started.",
+            f"{tv.fmt_ossec_ts(svc + 1, tz)} wazuh-agentd: INFO: Started (pid: 3001).",
+            f"{tv.fmt_ossec_ts(svc + 2, tz)} wazuh-logcollector: INFO: Started (pid: 3002).",
+            f"{tv.fmt_ossec_ts(svc + 3, tz)} wazuh-logcollector: INFO: Startup completed. Runtime-discovered files will be read from beginning.",
+            f"{tv.fmt_ossec_ts(svc + 4, tz)} wazuh-rootcheck: INFO: Started (pid: 3003).",
+            f"{tv.fmt_ossec_ts(svc + 4, tz)} wazuh-syscheckd: INFO: Started (pid: 3003).",
+            f"{tv.fmt_ossec_ts(svc + 4, tz)} wazuh-syscheckd: INFO: (6000): Starting daemon...",
+            f"{tv.fmt_ossec_ts(svc + 5, tz)} wazuh-modulesd: INFO: Started (pid: 3004).",
+            f"{tv.fmt_ossec_ts(svc + 6, tz)} wazuh-modulesd:sca: INFO: Module started.",
+            f"{tv.fmt_ossec_ts(svc + 7, tz)} wazuh-modulesd:syscollector: INFO: Module started.",
         ]) + "\n"
     elif log_mode == "stale_pre_restart":
         old = svc - 7200.0
         log_txt = (
-            tv.make_full_wazuh5_log_fixture(old)
-            + f"{tv.fmt_ossec_ts(svc + 1)} wazuh-agentd: INFO: Started (pid: 4001).\n"
-            + f"{tv.fmt_ossec_ts(svc + 2)} wazuh-syscheckd: INFO: Started (pid: 4002).\n"
-            + f"{tv.fmt_ossec_ts(svc + 3)} wazuh-modulesd: INFO: Started (pid: 4003).\n"
+            tv.make_full_wazuh5_log_fixture(old, tz=tz)
+            + f"{tv.fmt_ossec_ts(svc + 1, tz)} wazuh-agentd: INFO: Started (pid: 4001).\n"
+            + f"{tv.fmt_ossec_ts(svc + 2, tz)} wazuh-rootcheck: INFO: Started (pid: 4002).\n"
+            + f"{tv.fmt_ossec_ts(svc + 2, tz)} wazuh-syscheckd: INFO: Started (pid: 4002).\n"
+            + f"{tv.fmt_ossec_ts(svc + 3, tz)} wazuh-modulesd: INFO: Started (pid: 4003).\n"
+        )
+    elif log_mode == "midnight_rotated_gz":
+        # Live Debian 13.8 pattern: Dec 27 14:18 archived into ossec-27.log.gz, checked Dec 28 06:34 UTC
+        svc = tv.datetime.datetime(2026, 12, 27, 14, 18, 31, tzinfo=tz).timestamp()
+        now = tv.datetime.datetime(2026, 12, 28, 6, 34, 0, tzinfo=tz).timestamp()
+        log_txt = (
+            "2026/12/28 06:28:43 wazuh-syscheckd: INFO: Starting FIM synchronization.\n"
+            "2026/12/28 06:28:43 wazuh-syscheckd: INFO: FIM synchronization finished: nothing to send.\n"
+        )
+    elif log_mode == "stale_rotated_gz":
+        # Archive from Dec 26 20:00 (> 24h old at Dec 28 06:34 UTC)
+        now = tv.datetime.datetime(2026, 12, 28, 6, 34, 0, tzinfo=tz).timestamp()
+        svc = now - 120.0
+        log_txt = (
+            f"{tv.fmt_ossec_ts(svc + 1, tz)} wazuh-agentd: INFO: Started (pid: 5001).\n"
+            f"{tv.fmt_ossec_ts(svc + 2, tz)} wazuh-syscheckd: INFO: Started (pid: 5002).\n"
+            f"{tv.fmt_ossec_ts(svc + 2, tz)} wazuh-rootcheck: INFO: Started (pid: 5002).\n"
+            f"{tv.fmt_ossec_ts(svc + 3, tz)} wazuh-modulesd: INFO: Started (pid: 5003).\n"
         )
     else:
-        log_txt = tv.make_full_wazuh5_log_fixture(svc)
+        log_txt = tv.make_full_wazuh5_log_fixture(svc, tz=tz)
 
     lc_events = int(sc.get("lc_events", 18))
-    lc_state = tv.make_logcollector_state_fixture(now - 15, events=lc_events, bytes_read=lc_events * 120)
+    lc_end = (now - 15) if log_mode != "stale_rotated_gz" else (now - 100000)
+    lc_state = tv.make_logcollector_state_fixture(lc_end, events=lc_events, bytes_read=lc_events * 120)
     cfg = tv.build_mock_env(
         ossec_dir,
         os_dist=sc["os_dist"],
@@ -91,6 +113,23 @@ def stage(root: str, sc: dict) -> dict:
         reference_now_epoch=now,
         service_start_epoch=svc,
     )
+    cfg["endpoint_timezone"] = "UTC"
+
+    if log_mode == "midnight_rotated_gz":
+        tv.write_rotated_archive(
+            ossec_dir,
+            tv.datetime.date(2026, 12, 27),
+            tv.make_full_wazuh5_log_fixture(svc, tz=tz),
+            compressed=True,
+        )
+    elif log_mode == "stale_rotated_gz":
+        old_ts = tv.datetime.datetime(2026, 12, 27, 2, 0, 0, tzinfo=tz).timestamp()
+        tv.write_rotated_archive(
+            ossec_dir,
+            tv.datetime.date(2026, 12, 27),
+            tv.make_full_wazuh5_log_fixture(old_ts, tz=tz),
+            compressed=True,
+        )
 
     svc_active = sc.get("service_active", True)
 

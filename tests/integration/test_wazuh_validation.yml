@@ -31,9 +31,10 @@
         expected_identity_state: "enrolled_complete"
         expected_sca_policy: "cis_ubuntu24-04.yml"
         expected_sca_status: "passed"
-        expected_sca_level: "delivery"
+        expected_sca_level: "confirmed_delivery"
         expected_lc_status: "passed"
-        expected_lc_level: "delivery"
+        expected_lc_level: "scan"
+        expected_lc_confirmed_delivery: false
         expected_mgr_status: "passed"
         expected_conn_status: "passed"
         verify_readonly: true
@@ -45,9 +46,10 @@
         expected_identity_state: "enrolled_complete"
         expected_sca_policy: "cis_ubuntu26-04.yml"
         expected_sca_status: "passed"
-        expected_sca_level: "delivery"
+        expected_sca_level: "confirmed_delivery"
         expected_lc_status: "passed"
-        expected_lc_level: "delivery"
+        expected_lc_level: "scan"
+        expected_lc_confirmed_delivery: false
         expected_mgr_status: "passed"
         expected_conn_status: "passed"
       - name: "healthy_debian13_8"
@@ -58,9 +60,45 @@
         expected_identity_state: "enrolled_complete"
         expected_sca_policy: "cis_debian13.yml"
         expected_sca_status: "passed"
-        expected_sca_level: "delivery"
+        expected_sca_level: "confirmed_delivery"
         expected_lc_status: "passed"
-        expected_lc_level: "delivery"
+        expected_lc_level: "scan"
+        expected_lc_confirmed_delivery: false
+        expected_mgr_status: "passed"
+        expected_conn_status: "passed"
+      - name: "midnight_rotated_gz_archive"
+        os_dist: "Debian"
+        os_ver: "13.8"
+        os_major: "13"
+        log_mode: "midnight_rotated_gz"
+        expected_overall: "passed"
+        expected_identity_state: "enrolled_complete"
+        expected_sca_policy: "cis_debian13.yml"
+        expected_sca_status: "passed"
+        expected_sca_level: "confirmed_delivery"
+        expected_lc_status: "passed"
+        expected_lc_level: "scan"
+        expected_lc_confirmed_delivery: false
+        expected_fim_status: "passed"
+        expected_fim_level: "confirmed_delivery"
+        expected_rk_status: "passed"
+        expected_rk_confirmed_delivery: false
+        expected_archive: "logs/wazuh/2026/Dec/ossec-27.log.gz"
+        expected_mgr_status: "passed"
+        expected_conn_status: "passed"
+      - name: "stale_rotated_gz_archive"
+        os_dist: "Debian"
+        os_ver: "13.8"
+        os_major: "13"
+        log_mode: "stale_rotated_gz"
+        expected_overall: "passed_with_unavailable"
+        expected_identity_state: "enrolled_complete"
+        expected_sca_policy: "cis_debian13.yml"
+        expected_sca_status: "unavailable"
+        expected_lc_status: "unavailable"
+        expected_fim_status: "unavailable"
+        expected_rk_status: "unavailable"
+        expected_archive: "logs/wazuh/2026/Dec/ossec-27.log.gz"
         expected_mgr_status: "passed"
         expected_conn_status: "passed"
       - name: "startup_only_never_passes"
@@ -87,9 +125,9 @@
         expected_identity_state: "enrolled_complete"
         expected_sca_policy: "cis_ubuntu26-04.yml"
         expected_sca_status: "passed"
-        expected_sca_level: "delivery"
+        expected_sca_level: "confirmed_delivery"
         expected_lc_status: "passed"
-        expected_lc_level: "delivery"
+        expected_lc_level: "scan"
         expected_mgr_status: "failed"
         expected_conn_status: "passed"
       - name: "disconnected_agent_safe_check"
@@ -169,15 +207,16 @@
           loop_control:
             label: "{{ item.name }}"
 
-        - name: Capture read-only directory digest before validator runs (healthy_ubuntu24)
+        - name: Capture read-only directory digests before validator runs (live & rotated .gz)
           ansible.builtin.command:
             argv:
               - "{{ ansible_playbook_python }}"
               - "{{ stage_helper }}"
               - hash
-              - "{{ (staged_scenarios.results[0].stdout | from_json).ossec_dir }}"
+              - "{{ (staged_scenarios.results[item].stdout | from_json).ossec_dir }}"
           changed_when: false
           register: readonly_before
+          loop: [0, 3]
 
         - name: Execute real validate_wazuh_agent.py via Ansible --config-b64 pipeline for every scenario
           ansible.builtin.command:
@@ -194,20 +233,22 @@
           loop_control:
             label: "{{ item.item.name }}"
 
-        - name: Verify read-only directory digest is byte-for-byte unchanged after validator runs
+        - name: Verify read-only directory digests are byte-for-byte unchanged after validator runs
           ansible.builtin.command:
             argv:
               - "{{ ansible_playbook_python }}"
               - "{{ stage_helper }}"
               - hash
-              - "{{ (staged_scenarios.results[0].stdout | from_json).ossec_dir }}"
+              - "{{ (staged_scenarios.results[item].stdout | from_json).ossec_dir }}"
           changed_when: false
           register: readonly_after
+          loop: [0, 3]
 
         - name: Assert validate_wazuh_agent.py made zero filesystem mutations
           ansible.builtin.assert:
             that:
-              - readonly_before.stdout == readonly_after.stdout
+              - readonly_before.results[0].stdout == readonly_after.results[0].stdout
+              - readonly_before.results[1].stdout == readonly_after.results[1].stdout
             fail_msg: "Read-only violation: mock /var/ossec digest changed during validation!"
 
         - name: Assert structured 5-layer validation outcomes for all scenarios
@@ -222,12 +263,20 @@
               - rep.layers.service.checks.agent_connection.status == sc.expected_conn_status
               - (sc.expected_sca_level is not defined) or (rep.layers.telemetry.checks.sca_telemetry.facts.evidence_level == sc.expected_sca_level)
               - (sc.expected_lc_level is not defined) or (rep.layers.telemetry.checks.logcollector_telemetry.facts.evidence_level == sc.expected_lc_level)
+              - (sc.expected_lc_confirmed_delivery is not defined) or (rep.layers.telemetry.checks.logcollector_telemetry.facts.stages.confirmed_delivery == sc.expected_lc_confirmed_delivery)
               - (sc.expected_fim_status is not defined) or (rep.layers.telemetry.checks.fim_telemetry.status == sc.expected_fim_status)
+              - (sc.expected_fim_level is not defined) or (rep.layers.telemetry.checks.fim_telemetry.facts.evidence_level == sc.expected_fim_level)
+              - (sc.expected_rk_status is not defined) or (rep.layers.telemetry.checks.rootcheck_telemetry.status == sc.expected_rk_status)
+              - (sc.expected_rk_confirmed_delivery is not defined) or (rep.layers.telemetry.checks.rootcheck_telemetry.facts.stages.confirmed_delivery == sc.expected_rk_confirmed_delivery)
+              - (sc.expected_archive is not defined) or (sc.expected_archive in rep.log_sources.archives_scanned)
             fail_msg: >-
               Scenario '{{ sc.name }}' mismatch:
               overall={{ rep.overall_status }} (exp {{ sc.expected_overall }}),
               identity={{ rep.identity_state }} (exp {{ sc.expected_identity_state }}),
+              archives={{ rep.log_sources.archives_scanned }},
               sca={{ rep.layers.telemetry.checks.sca_telemetry }},
+              fim={{ rep.layers.telemetry.checks.fim_telemetry }},
+              rk={{ rep.layers.telemetry.checks.rootcheck_telemetry }},
               lc={{ rep.layers.telemetry.checks.logcollector_telemetry }},
               mgr={{ rep.layers.service.checks.manager_endpoint_configured }},
               conn={{ rep.layers.service.checks.agent_connection }}.

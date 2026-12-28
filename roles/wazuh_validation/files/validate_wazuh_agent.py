@@ -17,8 +17,10 @@ Outputs a single structured JSON object to stdout for Ansible consumption.
 
 import argparse
 import base64
+from collections import deque
 import datetime
 import glob
+import gzip
 import json
 import os
 import re
@@ -28,12 +30,23 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore[assignment]
+
 DAEMONS = (
     "wazuh-agentd",
     "wazuh-execd",
     "wazuh-logcollector",
     "wazuh-modulesd",
     "wazuh-syscheckd",
+)
+
+# Exact C-locale month directory names used by wazuh/wazuh@v5.0.0 src/shared/src/log_rotate.c
+WAZUH_MONTHS = (
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 )
 
 STOCK_CIS_SCA_MAP = {
@@ -300,21 +313,184 @@ def is_placeholder_manager_endpoint(endpoint: str) -> tuple[bool, str]:
     return False, ""
 
 
-def parse_ossec_log_entries(ossec_log_tail: str | None) -> list[tuple[float | None, str]]:
-    """Parse ossec.log tail lines into (local_epoch_or_None, line) tuples."""
-    if not ossec_log_tail:
+def resolve_endpoint_tz(cfg: dict) -> datetime.tzinfo:
+    """Return the endpoint's local timezone (or explicit test override via endpoint_timezone)."""
+    tz_name = str(cfg.get("endpoint_timezone") or "").strip()
+    if tz_name and ZoneInfo is not None:
+        try:
+            return ZoneInfo(tz_name)
+        except Exception:
+            pass
+    return datetime.datetime.now().astimezone().tzinfo or datetime.timezone.utc
+
+
+def parse_ossec_log_entries(
+    ossec_log_text: str | None,
+    endpoint_tz: datetime.tzinfo | None = None,
+) -> list[tuple[float | None, str]]:
+    """Parse Wazuh ossec.log lines into (epoch_or_None, line) tuples using endpoint local timezone."""
+    if not ossec_log_text:
         return []
+    tz = endpoint_tz or (datetime.datetime.now().astimezone().tzinfo or datetime.timezone.utc)
     entries: list[tuple[float | None, str]] = []
-    for raw_line in ossec_log_tail.splitlines():
+    for raw_line in ossec_log_text.splitlines():
         m = OSSEC_LOG_TS_RE.match(raw_line)
         ts: float | None = None
         if m:
             try:
-                ts = datetime.datetime.strptime(m.group(1), "%Y/%m/%d %H:%M:%S").timestamp()
+                dt = datetime.datetime.strptime(m.group(1), "%Y/%m/%d %H:%M:%S").replace(tzinfo=tz)
+                ts = dt.timestamp()
             except ValueError:
                 ts = None
         entries.append((ts, raw_line))
     return entries
+
+
+def read_bounded_archive_text(path: str, max_bytes: int = 2097152) -> str | None:
+    """Safely read a regular plain or .gz rotated log file with strict memory & byte bounds."""
+    st = lstat_info(path)
+    if not (st["exists"] and st["isreg"] and not st["islnk"]):
+        return None
+    if not path.endswith(".gz"):
+        return read_tail_text(path, max_bytes=max_bytes)
+
+    max_stream_bytes = max(max_bytes * 4, 4194304)
+    chunks: deque[bytes] = deque()
+    buffered = 0
+    total_streamed = 0
+    truncated = False
+    try:
+        with gzip.open(path, "rb") as fh:
+            while total_streamed < max_stream_bytes:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                total_streamed += len(chunk)
+                chunks.append(chunk)
+                buffered += len(chunk)
+                while buffered > max_bytes and chunks:
+                    dropped = chunks.popleft()
+                    buffered -= len(dropped)
+                    truncated = True
+    except (OSError, EOFError, gzip.BadGzipFile):
+        if not chunks:
+            return None
+
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    if truncated and "\n" in text:
+        text = text.split("\n", 1)[1]
+    return text
+
+
+def discover_rotated_ossec_archives(
+    base_dir: str,
+    now_epoch: float,
+    max_age_seconds: int,
+    max_archive_days: int,
+    max_archive_files: int,
+    endpoint_tz: datetime.tzinfo,
+) -> list[str]:
+    """Discover bounded rotated Wazuh agent logs under logs/wazuh/YYYY/Mon/ossec-DD*.log[.gz].
+
+    Matches wazuh/wazuh@v5.0.0 src/shared/src/log_rotate.c:
+    - Uses C-locale English month folders (Jan..Dec) in endpoint local time.
+    - Orders files chronologically (oldest date -> newest date; ossec-DD before ossec-DD-001, -002...).
+    - Skips symlinks and non-regular files.
+    """
+    if max_archive_days <= 0 or max_archive_files <= 0:
+        return []
+
+    now_local = datetime.datetime.fromtimestamp(now_epoch, tz=endpoint_tz)
+    if max_age_seconds > 0:
+        floor_local = datetime.datetime.fromtimestamp(now_epoch - float(max_age_seconds), tz=endpoint_tz)
+        needed_days = max(1, (now_local.date() - floor_local.date()).days)
+    else:
+        needed_days = 1
+    days_back = min(max_archive_days, needed_days)
+
+    ordered_paths: list[str] = []
+    for offset in range(days_back, -1, -1):
+        day = now_local.date() - datetime.timedelta(days=offset)
+        month_dir = os.path.join(base_dir, "logs", "wazuh", f"{day.year:04d}", WAZUH_MONTHS[day.month - 1])
+        if not os.path.isdir(month_dir):
+            continue
+
+        day_prefix = f"ossec-{day.day:02d}"
+        # Base slot (first rotation of that calendar day): prefer .gz, fall back to uncompressed .log
+        base_gz = os.path.join(month_dir, f"{day_prefix}.log.gz")
+        base_plain = os.path.join(month_dir, f"{day_prefix}.log")
+        base_st_gz = lstat_info(base_gz)
+        base_st_plain = lstat_info(base_plain)
+        if base_st_gz["exists"] and base_st_gz["isreg"] and not base_st_gz["islnk"]:
+            ordered_paths.append(base_gz)
+        elif base_st_plain["exists"] and base_st_plain["isreg"] and not base_st_plain["islnk"]:
+            ordered_paths.append(base_plain)
+
+        # Multi-rotation slots: ossec-DD-001.log[.gz], ossec-DD-002.log[.gz], ... (ascending = oldest -> newest)
+        slot_re = re.compile(rf"^{re.escape(day_prefix)}-(\d+)\.log(\.gz)?$")
+        slots: dict[int, str] = {}
+        try:
+            dir_entries = os.listdir(month_dir)
+        except OSError:
+            dir_entries = []
+        for fname in dir_entries:
+            m = slot_re.match(fname)
+            if not m:
+                continue
+            slot_num = int(m.group(1))
+            full_path = os.path.join(month_dir, fname)
+            st = lstat_info(full_path)
+            if not (st["exists"] and st["isreg"] and not st["islnk"]):
+                continue
+            # Prefer .gz when both compressed and uncompressed forms exist for the same slot
+            if slot_num not in slots or fname.endswith(".gz"):
+                slots[slot_num] = full_path
+        for slot_num in sorted(slots.keys()):
+            ordered_paths.append(slots[slot_num])
+
+    return ordered_paths[-max_archive_files:]
+
+
+def collect_wazuh_log_entries(
+    cfg: dict,
+    now_epoch: float,
+    endpoint_tz: datetime.tzinfo,
+) -> tuple[list[tuple[float | None, str]], dict]:
+    """Read bounded rotated archive logs followed by current ossec.log in chronological order."""
+    base_dir = cfg["base_dir"]
+    max_age = int(cfg.get("telemetry_max_age_seconds", 86400))
+    max_days = int(cfg.get("telemetry_max_archive_days", 2))
+    max_files = int(cfg.get("telemetry_max_archive_files", 4))
+    max_archive_bytes = int(cfg.get("telemetry_max_archive_bytes", 2097152))
+
+    archive_paths = discover_rotated_ossec_archives(
+        base_dir=base_dir,
+        now_epoch=now_epoch,
+        max_age_seconds=max_age,
+        max_archive_days=max_days,
+        max_archive_files=max_files,
+        endpoint_tz=endpoint_tz,
+    )
+
+    entries: list[tuple[float | None, str]] = []
+    archives_read: list[str] = []
+    for apath in archive_paths:
+        txt = read_bounded_archive_text(apath, max_bytes=max_archive_bytes)
+        if txt is not None:
+            archives_read.append(os.path.relpath(apath, base_dir))
+            entries.extend(parse_ossec_log_entries(txt, endpoint_tz=endpoint_tz))
+
+    current_log_path = os.path.join(base_dir, "logs", "ossec.log")
+    current_tail = read_tail_text(current_log_path, max_bytes=524288)
+    if current_tail is not None:
+        entries.extend(parse_ossec_log_entries(current_tail, endpoint_tz=endpoint_tz))
+
+    meta = {
+        "current_log_readable": current_tail is not None,
+        "archives_scanned": archives_read,
+        "any_log_readable": (current_tail is not None) or bool(archives_read),
+    }
+    return entries, meta
 
 
 def get_systemd_service_start_epoch(cfg: dict, now_epoch: float) -> float | None:
@@ -338,7 +514,7 @@ def get_systemd_service_start_epoch(cfg: dict, now_epoch: float) -> float | None
 
 def split_fresh_and_stale_entries(
     entries: list[tuple[float | None, str]],
-    daemon_name: str | None,
+    daemon_names: str | tuple[str, ...] | None,
     now_epoch: float,
     max_age_seconds: int,
     service_start_epoch: float | None,
@@ -348,11 +524,18 @@ def split_fresh_and_stale_entries(
         return [], []
 
     session_start_idx = 0
-    if daemon_name:
-        start_re = re.compile(rf"\b{re.escape(daemon_name)}: INFO: Started \(pid: \d+\)\.")
+    if daemon_names:
+        names = (daemon_names,) if isinstance(daemon_names, str) else tuple(daemon_names)
+        escaped = "|".join(re.escape(n) for n in names)
+        start_re = re.compile(rf"\b(?:{escaped}): INFO: Started \(pid: (\d+)\)\.")
+        last_start_pid: str | None = None
         for idx, (_, line) in enumerate(entries):
-            if start_re.search(line):
-                session_start_idx = idx
+            m = start_re.search(line)
+            if m:
+                pid = m.group(1)
+                if pid != last_start_pid:
+                    session_start_idx = idx
+                    last_start_pid = pid
 
     floors: list[float] = []
     if service_start_epoch is not None:
@@ -833,12 +1016,15 @@ def check_layer4_config(
     identity_state: str = "enrolled_complete",
     service_ctx: dict | None = None,
     now_epoch: float | None = None,
+    log_entries: list[tuple[float | None, str]] | None = None,
+    endpoint_tz: datetime.tzinfo | None = None,
 ) -> dict:
     checks: dict[str, dict] = {}
     base_dir = cfg["base_dir"]
     now_ts = float(now_epoch) if now_epoch is not None else float(cfg.get("reference_now_epoch", time.time()))
     max_age = int(cfg.get("telemetry_max_age_seconds", 86400))
     svc_start = service_ctx.get("service_start_epoch") if service_ctx else cfg.get("service_start_epoch")
+    tz = endpoint_tz or resolve_endpoint_tz(cfg)
 
     if not installed:
         for key in ("daemon_config_tests", "central_agent_conf_sync", "local_internal_options_audit", "deprecated_4x_syntax"):
@@ -882,7 +1068,7 @@ def check_layer4_config(
     else:
         agent_conf_path = os.path.join(base_dir, "etc", "shared", "agent.conf")
         ac_stat = lstat_info(agent_conf_path)
-        entries = parse_ossec_log_entries(ossec_log_tail)
+        entries = log_entries if log_entries is not None else parse_ossec_log_entries(ossec_log_tail, endpoint_tz=tz)
         fresh_lines, _ = split_fresh_and_stale_entries(entries, None, now_ts, max_age, svc_start)
         fresh_text = "\n".join(fresh_lines)
         conf_errors = []
@@ -1003,12 +1189,16 @@ def check_layer5_telemetry(
     ossec_log_tail: str | None,
     service_ctx: dict | None = None,
     now_epoch: float | None = None,
+    log_entries: list[tuple[float | None, str]] | None = None,
+    log_sources: dict | None = None,
+    endpoint_tz: datetime.tzinfo | None = None,
 ) -> dict:
     checks: dict[str, dict] = {}
     base_dir = cfg["base_dir"]
     now_ts = float(now_epoch) if now_epoch is not None else float(cfg.get("reference_now_epoch", time.time()))
     max_age = int(cfg.get("telemetry_max_age_seconds", 86400))
     require_delivery = bool(cfg.get("require_telemetry_delivery", False))
+    tz = endpoint_tz or resolve_endpoint_tz(cfg)
 
     if service_ctx is None:
         service_ctx = {
@@ -1023,7 +1213,6 @@ def check_layer5_telemetry(
     svc_active = bool(service_ctx.get("service_active", False))
     daemons_running = set(service_ctx.get("daemons_running") or set())
     agent_connected = bool(service_ctx.get("agent_connected", False))
-    agent_msg_count = service_ctx.get("agent_msg_count")
     svc_start = service_ctx.get("service_start_epoch")
 
     runtime_keys = (
@@ -1093,20 +1282,38 @@ def check_layer5_telemetry(
             )
         return checks
 
-    entries = parse_ossec_log_entries(ossec_log_tail)
+    if log_entries is None:
+        entries = parse_ossec_log_entries(ossec_log_tail, endpoint_tz=tz)
+        sources_meta = {
+            "current_log_readable": ossec_log_tail is not None,
+            "archives_scanned": [],
+            "any_log_readable": ossec_log_tail is not None,
+        }
+    else:
+        entries = log_entries
+        sources_meta = log_sources or {
+            "current_log_readable": ossec_log_tail is not None,
+            "archives_scanned": [],
+            "any_log_readable": bool(entries) or (ossec_log_tail is not None),
+        }
 
-    def eval_three_stage_module(
+    archives_scanned = list(sources_meta.get("archives_scanned") or [])
+    any_log_readable = bool(sources_meta.get("any_log_readable", False))
+
+    def eval_four_stage_module(
         *,
         label: str,
         owning_daemon: str,
+        session_daemons: tuple[str, ...],
         section: str | None,
         wodle_name: str | None,
+        delivery_model: str,
         startup_patterns: list[str],
-        runtime_patterns: list[str],
-        delivery_patterns: list[str],
+        scan_patterns: list[str],
+        sync_patterns: list[str],
+        confirmed_delivery_patterns: list[str],
         disabled_log_patterns: list[str] | None = None,
         deferred_log_patterns: list[str] | None = None,
-        delivery_from_runtime_when_connected: bool = False,
     ) -> dict:
         # 1. Config-disabled check always takes precedence (even if service stopped or old logs exist)
         if section is not None and check_section_disabled(xml_texts, section, wodle_name=wodle_name) is True:
@@ -1126,28 +1333,42 @@ def check_layer5_telemetry(
                     "owning_daemon": owning_daemon,
                     "service_running": False,
                     "agent_connected": agent_connected,
+                    "delivery_verification": delivery_model,
                     "freshness": "none",
                     "evidence_level": "none",
-                    "stages": {"startup": False, "runtime_activity": False, "data_delivery": False},
+                    "stages": {
+                        "startup": False,
+                        "scan": False,
+                        "synchronization": False,
+                        "confirmed_delivery": False,
+                    },
+                    "archives_scanned": archives_scanned,
                 },
             )
 
-        if ossec_log_tail is None:
+        if not any_log_readable:
             return make_check(
                 "unavailable",
-                f"Log file {os.path.join(base_dir, 'logs', 'ossec.log')} is not readable yet.",
+                f"Neither {os.path.join(base_dir, 'logs', 'ossec.log')} nor recent rotated archives are readable yet.",
                 {
                     "owning_daemon": owning_daemon,
                     "service_running": True,
                     "agent_connected": agent_connected,
+                    "delivery_verification": delivery_model,
                     "freshness": "none",
                     "evidence_level": "none",
-                    "stages": {"startup": False, "runtime_activity": False, "data_delivery": False},
+                    "stages": {
+                        "startup": False,
+                        "scan": False,
+                        "synchronization": False,
+                        "confirmed_delivery": False,
+                    },
+                    "archives_scanned": archives_scanned,
                 },
             )
 
         fresh_lines, stale_lines = split_fresh_and_stale_entries(
-            entries, owning_daemon, now_ts, max_age, svc_start
+            entries, session_daemons, now_ts, max_age, svc_start
         )
 
         # 3. Runtime disabled log message in current session
@@ -1158,65 +1379,100 @@ def check_layer5_telemetry(
                 {"owning_daemon": owning_daemon, "service_running": True},
             )
 
-        startup_ev = _find_last_match(fresh_lines, startup_patterns)
-        runtime_ev = _find_last_match(fresh_lines, runtime_patterns)
-        delivery_ev = _find_last_match(fresh_lines, delivery_patterns) if delivery_patterns else None
+        startup_ev = _find_last_match(fresh_lines, startup_patterns) if startup_patterns else None
+        scan_ev = _find_last_match(fresh_lines, scan_patterns) if scan_patterns else None
+        sync_ev = _find_last_match(fresh_lines, sync_patterns) if sync_patterns else None
+        delivery_ev = _find_last_match(fresh_lines, confirmed_delivery_patterns) if confirmed_delivery_patterns else None
         deferred_ev = _find_last_match(fresh_lines, deferred_log_patterns) if deferred_log_patterns else None
 
         stale_ev = _find_last_match(
             stale_lines,
-            delivery_patterns + runtime_patterns + startup_patterns,
+            confirmed_delivery_patterns + sync_patterns + scan_patterns + startup_patterns,
         )
 
-        has_startup = bool(startup_ev or runtime_ev or delivery_ev)
-        has_runtime = bool(runtime_ev or delivery_ev)
-        if delivery_ev is not None:
-            has_delivery = agent_connected
-        elif delivery_from_runtime_when_connected and runtime_ev is not None:
-            has_delivery = agent_connected and (agent_msg_count is None or agent_msg_count > 0)
-        else:
-            has_delivery = False
+        has_startup = bool(startup_ev or scan_ev or sync_ev or delivery_ev)
+        has_scan = bool(scan_ev)
+        has_sync = bool(sync_ev or delivery_ev)
+        # Confirmed delivery requires an explicit sync-protocol completion log AND live Manager connection;
+        # never fabricated from local counters or connectivity alone.
+        has_confirmed_delivery = bool(delivery_model == "sync_protocol" and delivery_ev and agent_connected)
 
         facts = {
             "owning_daemon": owning_daemon,
             "service_running": True,
             "agent_connected": agent_connected,
+            "delivery_verification": delivery_model,
             "stages": {
                 "startup": has_startup,
-                "runtime_activity": has_runtime,
-                "data_delivery": has_delivery,
+                "scan": has_scan,
+                "synchronization": has_sync,
+                "confirmed_delivery": has_confirmed_delivery,
             },
             "stale_evidence_detected": bool(stale_ev),
             "sync_deferred": bool(deferred_ev),
+            "archives_scanned": archives_scanned,
         }
 
-        if has_delivery:
+        if has_confirmed_delivery:
             facts["freshness"] = "fresh"
-            facts["evidence_level"] = "delivery"
+            facts["evidence_level"] = "confirmed_delivery"
             return make_check(
                 "passed",
-                f"{label} runtime activity and Manager data delivery verified in current session.",
+                f"{label} scan/sync and Manager sync-protocol delivery confirmed in current session.",
                 facts,
             )
 
-        if has_runtime:
+        if has_sync:
             facts["freshness"] = "fresh"
-            facts["evidence_level"] = "runtime_activity"
+            facts["evidence_level"] = "synchronization"
             if not agent_connected:
                 return make_check(
                     "unavailable",
-                    f"{label} local runtime activity observed, but Manager delivery cannot be confirmed while agent is disconnected.",
+                    f"{label} synchronization activity observed, but Manager delivery cannot be confirmed while agent is disconnected.",
                     facts,
                 )
             if require_delivery:
                 return make_check(
                     "unavailable",
-                    f"{label} runtime activity observed in current session, awaiting Manager data delivery confirmation.",
+                    f"{label} synchronization cycle observed, but no confirmed data delivery ('finished successfully') occurred within the freshness window.",
                     facts,
                 )
             return make_check(
                 "passed",
-                f"{label} runtime activity observed in current session (Manager data delivery/sync not yet observed).",
+                f"{label} synchronization cycle verified in current session (no new delta delivery confirmed in freshness window).",
+                facts,
+            )
+
+        if has_scan:
+            facts["freshness"] = "fresh"
+            facts["evidence_level"] = "scan"
+            if not agent_connected:
+                return make_check(
+                    "unavailable",
+                    f"{label} local scan observed, but agent is disconnected from Wazuh Manager.",
+                    facts,
+                )
+            if require_delivery:
+                if delivery_model == "endpoint_local_only":
+                    return make_check(
+                        "unavailable",
+                        f"{label} local scan verified, but Manager receipt cannot be confirmed from endpoint-only telemetry.",
+                        facts,
+                    )
+                return make_check(
+                    "unavailable",
+                    f"{label} local scan observed in current session, awaiting Manager sync-protocol delivery confirmation.",
+                    facts,
+                )
+            if delivery_model == "endpoint_local_only":
+                return make_check(
+                    "passed",
+                    f"{label} local scan verified on connected agent (Manager receipt is not verifiable from endpoint-only logs).",
+                    facts,
+                )
+            return make_check(
+                "passed",
+                f"{label} scan observed in current session (Manager synchronization/delivery not yet observed).",
                 facts,
             )
 
@@ -1225,7 +1481,7 @@ def check_layer5_telemetry(
             facts["evidence_level"] = "startup"
             return make_check(
                 "unavailable",
-                f"{label} startup observed, but no runtime collection/scan or data delivery recorded yet (startup alone is not proof of collection or delivery).",
+                f"{label} startup observed, but no scan, synchronization, or delivery recorded yet (startup alone is not proof of collection or delivery).",
                 facts,
             )
 
@@ -1234,7 +1490,7 @@ def check_layer5_telemetry(
             facts["evidence_level"] = "stale"
             return make_check(
                 "unavailable",
-                f"Only stale pre-restart or expired {label} log evidence found; no fresh runtime activity in current session.",
+                f"Only stale pre-restart or expired {label} log evidence found; no fresh activity in current session.",
                 facts,
             )
 
@@ -1242,24 +1498,29 @@ def check_layer5_telemetry(
         facts["evidence_level"] = "none"
         return make_check(
             "unavailable",
-            f"No {label} runtime activity or delivery evidence found in current ossec.log session yet.",
+            f"No {label} scan, synchronization, or delivery evidence found in current freshness window.",
             facts,
         )
 
     # SCA — verified against wazuh/wazuh@v5.0.0 src/wazuh_modules/sca/sca_impl/src/sca_impl.cpp
-    checks["sca_telemetry"] = eval_three_stage_module(
+    checks["sca_telemetry"] = eval_four_stage_module(
         label="SCA",
         owning_daemon="wazuh-modulesd",
+        session_daemons=("wazuh-modulesd",),
         section="sca",
         wodle_name=None,
+        delivery_model="sync_protocol",
         startup_patterns=[
             r"wazuh-modulesd:sca: INFO: (Module started|Loaded policy|Policy .* loaded)",
         ],
-        runtime_patterns=[
+        scan_patterns=[
             r"wazuh-modulesd:sca: INFO: (Scan started\.|Scan ended\.|Starting evaluation of policy|Evaluation finished)",
         ],
-        delivery_patterns=[
-            r"wazuh-modulesd:sca: INFO: (SCA synchronization finished successfully\.|SCA synchronization finished: nothing to send\.|Recovery of index .* completed\.)",
+        sync_patterns=[
+            r"wazuh-modulesd:sca: INFO: (Starting SCA synchronization\.|SCA synchronization finished: nothing to send\.)",
+        ],
+        confirmed_delivery_patterns=[
+            r"wazuh-modulesd:sca: INFO: (SCA synchronization finished successfully\.|Recovery of index .* completed\.)",
         ],
         disabled_log_patterns=[
             r"wazuh-modulesd:sca: INFO: SCA module is disabled\.",
@@ -1270,19 +1531,24 @@ def check_layer5_telemetry(
     )
 
     # Syscollector — verified against wazuh/wazuh@v5.0.0 src/wazuh_modules/syscollector/src/syscollectorImp.cpp
-    checks["syscollector_telemetry"] = eval_three_stage_module(
+    checks["syscollector_telemetry"] = eval_four_stage_module(
         label="Syscollector",
         owning_daemon="wazuh-modulesd",
+        session_daemons=("wazuh-modulesd",),
         section="wodle",
         wodle_name="syscollector",
+        delivery_model="sync_protocol",
         startup_patterns=[
             r"wazuh-modulesd:syscollector: INFO: Module started\.?",
         ],
-        runtime_patterns=[
+        scan_patterns=[
             r"wazuh-modulesd:syscollector: INFO: (Starting evaluation\.|Evaluation finished\.)",
         ],
-        delivery_patterns=[
-            r"wazuh-modulesd:syscollector: INFO: (Syscollector synchronization process finished successfully\.|Syscollector synchronization process finished: nothing to send\.|VD first sync completed, metadata marker persisted\.|Syscollector flush completed successfully|Recovery of index .* completed\.)",
+        sync_patterns=[
+            r"wazuh-modulesd:syscollector: INFO: (Starting inventory synchronization\.|Syscollector synchronization process finished: nothing to send\.)",
+        ],
+        confirmed_delivery_patterns=[
+            r"wazuh-modulesd:syscollector: INFO: (Syscollector synchronization process finished successfully\.|VD first sync completed, metadata marker persisted\.|Syscollector flush completed successfully|Recovery of index .* completed\.)",
         ],
         disabled_log_patterns=[
             r"wazuh-modulesd:syscollector: INFO: All collectors are disabled\.",
@@ -1292,20 +1558,25 @@ def check_layer5_telemetry(
         ],
     )
 
-    # FIM (syscheckd) — verified against wazuh/wazuh@v5.0.0 src/syscheckd/src/run_check.c & information_messages.h
-    checks["fim_telemetry"] = eval_three_stage_module(
+    # FIM (syscheckd) — verified against wazuh/wazuh@v5.0.0 src/syscheckd/src/run_check.c & live Debian 13.8 logs
+    checks["fim_telemetry"] = eval_four_stage_module(
         label="FIM (syscheck)",
         owning_daemon="wazuh-syscheckd",
+        session_daemons=("wazuh-syscheckd",),
         section="syscheck",
         wodle_name=None,
+        delivery_model="sync_protocol",
         startup_patterns=[
             r"wazuh-syscheckd: INFO: (Started \(pid: \d+\)\.|(\(6000\)|\(6003\)|\(6012\)|\(6019\)):)",
         ],
-        runtime_patterns=[
+        scan_patterns=[
             r"wazuh-syscheckd: INFO: \((6008|6009)\):",
         ],
-        delivery_patterns=[
-            r"wazuh-syscheckd: INFO: (FIM synchronization( requested by agent-info)? finished (successfully\.|: nothing to send\.)|Recovery of index '.*' completed\.)",
+        sync_patterns=[
+            r"wazuh-syscheckd: INFO: (Starting FIM synchronization.*|FIM synchronization( requested by agent-info)? finished: nothing to send\.)",
+        ],
+        confirmed_delivery_patterns=[
+            r"wazuh-syscheckd: INFO: (FIM synchronization( requested by agent-info)? finished successfully\.|Recovery of index '.*' completed\.)",
         ],
         disabled_log_patterns=[
             r"wazuh-syscheckd: INFO: (\(6001\): File integrity monitoring disabled\.|Syscheck is disabled\.)",
@@ -1335,7 +1606,7 @@ def check_layer5_telemetry(
             "FIM eBPF who-data is configured, but wazuh-syscheckd / wazuh-agent.service is not running.",
         )
     else:
-        fim_fresh, _ = split_fresh_and_stale_entries(entries, "wazuh-syscheckd", now_ts, max_age, svc_start)
+        fim_fresh, _ = split_fresh_and_stale_entries(entries, ("wazuh-syscheckd",), now_ts, max_age, svc_start)
         ebpf_ok = bool(_find_last_match(fim_fresh, [r"wazuh-syscheckd:.*\(6048\)"]))
         ebpf_fallback = bool(_find_last_match(fim_fresh, [r"wazuh-syscheckd:.*\(6959\)"]))
         if ebpf_fallback:
@@ -1360,8 +1631,7 @@ def check_layer5_telemetry(
             )
 
     # Logcollector — verified against wazuh/wazuh@v5.0.0 logcollector.c + state.c
-    # Startup (`Started` / `Startup completed`) is strictly distinguished from actual
-    # event collection (`wazuh-logcollector.state` events/bytes > 0) and Manager delivery.
+    # Endpoint-local state proves startup and local collection only; it does NOT claim Manager receipt.
     lc_has_localfiles = has_configured_localfiles(xml_texts)
     lc_running = svc_active and ("wazuh-logcollector" in daemons_running)
     if xml_texts and not lc_has_localfiles:
@@ -1378,13 +1648,20 @@ def check_layer5_telemetry(
                 "owning_daemon": "wazuh-logcollector",
                 "service_running": False,
                 "agent_connected": agent_connected,
+                "delivery_verification": "endpoint_local_only",
                 "freshness": "none",
                 "evidence_level": "none",
-                "stages": {"startup": False, "runtime_activity": False, "data_delivery": False},
+                "stages": {
+                    "startup": False,
+                    "scan": False,
+                    "synchronization": False,
+                    "confirmed_delivery": False,
+                },
+                "archives_scanned": archives_scanned,
             },
         )
     else:
-        lc_fresh, lc_stale = split_fresh_and_stale_entries(entries, "wazuh-logcollector", now_ts, max_age, svc_start)
+        lc_fresh, lc_stale = split_fresh_and_stale_entries(entries, ("wazuh-logcollector",), now_ts, max_age, svc_start)
         lc_startup_patterns = [
             r"wazuh-logcollector: INFO: Started \(pid: \d+\)\.",
             r"wazuh-logcollector: INFO: Startup completed\.",
@@ -1395,24 +1672,20 @@ def check_layer5_telemetry(
         lc_state = read_logcollector_state(base_dir, now_ts, max_age, svc_start)
 
         has_startup = bool(lc_startup_ev) or (lc_state["fresh"] and lc_state["monitored_locations"] > 0)
-        has_runtime = bool(lc_state["fresh"] and (lc_state["total_events"] > 0 or lc_state["total_bytes"] > 0))
-        all_dropped = bool(has_runtime and lc_state["total_events"] > 0 and lc_state["total_drops"] >= lc_state["total_events"])
-        has_delivery = bool(
-            has_runtime
-            and not all_dropped
-            and agent_connected
-            and (agent_msg_count is None or agent_msg_count > 0)
-        )
+        has_collection = bool(lc_state["fresh"] and (lc_state["total_events"] > 0 or lc_state["total_bytes"] > 0))
+        all_dropped = bool(has_collection and lc_state["total_events"] > 0 and lc_state["total_drops"] >= lc_state["total_events"])
         stale_detected = bool(lc_stale_ev) or bool(lc_state["stale"])
 
         lc_facts = {
             "owning_daemon": "wazuh-logcollector",
             "service_running": True,
             "agent_connected": agent_connected,
+            "delivery_verification": "endpoint_local_only",
             "stages": {
                 "startup": has_startup,
-                "runtime_activity": has_runtime,
-                "data_delivery": has_delivery,
+                "scan": has_collection,
+                "synchronization": False,
+                "confirmed_delivery": False,
             },
             "state_file_exists": lc_state["exists"],
             "state_file_fresh": lc_state["fresh"],
@@ -1421,43 +1694,36 @@ def check_layer5_telemetry(
             "total_bytes": lc_state["total_bytes"],
             "total_drops": lc_state["total_drops"],
             "stale_evidence_detected": stale_detected,
+            "archives_scanned": archives_scanned,
         }
 
         if all_dropped:
             lc_facts["freshness"] = "fresh"
-            lc_facts["evidence_level"] = "runtime_activity"
+            lc_facts["evidence_level"] = "scan"
             checks["logcollector_telemetry"] = make_check(
                 "failed",
                 f"Logcollector collected {lc_state['total_events']} event(s) but dropped {lc_state['total_drops']} (100% dropped).",
                 lc_facts,
             )
-        elif has_delivery:
+        elif has_collection:
             lc_facts["freshness"] = "fresh"
-            lc_facts["evidence_level"] = "delivery"
-            checks["logcollector_telemetry"] = make_check(
-                "passed",
-                f"Logcollector collected {lc_state['total_events']} event(s) ({lc_state['total_bytes']} bytes, {lc_state['total_drops']} drops) with live Manager connection.",
-                lc_facts,
-            )
-        elif has_runtime:
-            lc_facts["freshness"] = "fresh"
-            lc_facts["evidence_level"] = "runtime_activity"
+            lc_facts["evidence_level"] = "scan"
             if not agent_connected:
                 checks["logcollector_telemetry"] = make_check(
                     "unavailable",
-                    f"Logcollector collected {lc_state['total_events']} event(s) locally, but Manager delivery cannot be confirmed while agent is disconnected.",
+                    f"Logcollector collected {lc_state['total_events']} event(s) locally, but agent is disconnected from Wazuh Manager.",
                     lc_facts,
                 )
             elif require_delivery:
                 checks["logcollector_telemetry"] = make_check(
                     "unavailable",
-                    f"Logcollector collected {lc_state['total_events']} event(s), awaiting agent event delivery confirmation (msg_count={agent_msg_count}).",
+                    f"Logcollector collected {lc_state['total_events']} event(s) locally, but Manager receipt cannot be confirmed from endpoint-only state.",
                     lc_facts,
                 )
             else:
                 checks["logcollector_telemetry"] = make_check(
                     "passed",
-                    f"Logcollector collected {lc_state['total_events']} event(s) ({lc_state['total_bytes']} bytes) in current session (Manager delivery not yet confirmed).",
+                    f"Logcollector collected {lc_state['total_events']} event(s) ({lc_state['total_bytes']} bytes, {lc_state['total_drops']} drops) locally on connected agent (Manager receipt is not verifiable from endpoint-only state).",
                     lc_facts,
                 )
         elif has_startup:
@@ -1485,21 +1751,24 @@ def check_layer5_telemetry(
                 lc_facts,
             )
 
-    # Rootcheck — verified against wazuh/wazuh@v5.0.0 src/rootcheck/src/run_rk_check.c
-    checks["rootcheck_telemetry"] = eval_three_stage_module(
+    # Rootcheck — verified against live Debian 13.8 Wazuh 5.0.0 logs (`wazuh-rootcheck: INFO: ...`)
+    # Runs inside wazuh-syscheckd; endpoint logs prove startup/scan only (never Manager receipt).
+    checks["rootcheck_telemetry"] = eval_four_stage_module(
         label="Rootcheck",
         owning_daemon="wazuh-syscheckd",
+        session_daemons=("wazuh-syscheckd", "wazuh-rootcheck"),
         section="rootcheck",
         wodle_name=None,
+        delivery_model="endpoint_local_only",
         startup_patterns=[
+            r"wazuh-rootcheck: INFO: (Started \(pid: \d+\)\.|Hidden process check:)",
             r"wazuh-syscheckd: INFO: Starting rootcheck real-time monitoring\.",
         ],
-        runtime_patterns=[
-            r"(wazuh-syscheckd|rootcheck): INFO: Starting rootcheck scan\.?",
+        scan_patterns=[
+            r"(wazuh-rootcheck|wazuh-syscheckd|rootcheck): INFO: (Starting rootcheck scan\.?|Rootcheck scan ended\.?|Ending rootcheck scan\.?)",
         ],
-        delivery_patterns=[
-            r"(wazuh-syscheckd|rootcheck): INFO: Ending rootcheck scan\.?",
-        ],
+        sync_patterns=[],
+        confirmed_delivery_patterns=[],
     )
 
     return checks
@@ -1525,14 +1794,15 @@ def summarize_layer(checks: dict[str, dict]) -> str:
 def build_report(cfg: dict) -> dict:
     base_dir = cfg["base_dir"]
     now_epoch = float(cfg.get("reference_now_epoch", time.time()))
+    endpoint_tz = resolve_endpoint_tz(cfg)
     ossec_conf_path = os.path.join(base_dir, "etc", "ossec.conf")
     agent_conf_path = os.path.join(base_dir, "etc", "shared", "agent.conf")
-    ossec_log_path = os.path.join(base_dir, "logs", "ossec.log")
 
     ossec_conf_text = read_tail_text(ossec_conf_path, max_bytes=262144) or ""
     agent_conf_text = read_tail_text(agent_conf_path, max_bytes=262144) or ""
-    ossec_log_tail = read_tail_text(ossec_log_path, max_bytes=524288)
     xml_texts = [t for t in (ossec_conf_text, agent_conf_text) if t]
+
+    log_entries, log_sources = collect_wazuh_log_entries(cfg, now_epoch=now_epoch, endpoint_tz=endpoint_tz)
 
     layer1, installed = check_layer1_package(cfg)
     layer2, identity_state = check_layer2_identity(cfg, installed)
@@ -1541,19 +1811,24 @@ def build_report(cfg: dict) -> dict:
         cfg,
         installed,
         ossec_conf_text,
-        ossec_log_tail,
+        None,
         identity_state=identity_state,
         service_ctx=service_ctx,
         now_epoch=now_epoch,
+        log_entries=log_entries,
+        endpoint_tz=endpoint_tz,
     )
     layer5 = check_layer5_telemetry(
         cfg,
         installed,
         identity_state,
         xml_texts,
-        ossec_log_tail,
+        None,
         service_ctx=service_ctx,
         now_epoch=now_epoch,
+        log_entries=log_entries,
+        log_sources=log_sources,
+        endpoint_tz=endpoint_tz,
     )
 
     layers = {
@@ -1586,6 +1861,7 @@ def build_report(cfg: dict) -> dict:
         "identity_state": identity_state,
         "overall_status": overall,
         "counts": counts,
+        "log_sources": log_sources,
         "layers": layers,
     }
 

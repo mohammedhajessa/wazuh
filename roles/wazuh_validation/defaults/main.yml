@@ -34,8 +34,14 @@ wazuh_validation_check_telemetry: true
 # Maximum age (seconds) for Layer 5 telemetry log/state evidence before treating it as stale
 wazuh_validation_telemetry_max_age_seconds: 86400
 
-# When true, Layer 5 requires confirmed Manager data delivery/sync (not just local scan/collection)
-# Note: startup alone is NEVER treated as proof of collection or delivery regardless of this setting.
+# Bounded daily rotated archive lookup under <base_dir>/logs/wazuh/YYYY/Mon/ossec-DD*.log[.gz]
+wazuh_validation_telemetry_max_archive_days: 2
+wazuh_validation_telemetry_max_archive_files: 4
+wazuh_validation_telemetry_max_archive_bytes: 2097152
+
+# When true, Layer 5 requires explicit sync-protocol delivery confirmation (not just local scan/collection).
+# Note: startup alone is NEVER treated as proof of collection or delivery, and endpoint-only checks
+# NEVER claim Manager receipt for non-sync streams (Logcollector, Rootcheck) from local counters alone.
 wazuh_validation_require_telemetry_delivery: false
 
 # Failure gates:

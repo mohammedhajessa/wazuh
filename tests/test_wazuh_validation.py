@@ -13,6 +13,7 @@ Run locally or on the Ansible Controller:
 from __future__ import annotations
 
 import datetime
+import gzip
 import importlib.util
 import json
 import os
@@ -22,9 +23,15 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore[assignment]
+
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VALIDATOR_PATH = REPO_ROOT / "roles" / "wazuh_validation" / "files" / "validate_wazuh_agent.py"
+WAZUH_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
 def load_validator():
@@ -35,12 +42,34 @@ def load_validator():
     return module
 
 
-def fmt_ossec_ts(epoch: float) -> str:
-    return datetime.datetime.fromtimestamp(epoch).strftime("%Y/%m/%d %H:%M:%S")
+def fmt_ossec_ts(epoch: float, tz: datetime.tzinfo | None = None) -> str:
+    return datetime.datetime.fromtimestamp(epoch, tz=tz).strftime("%Y/%m/%d %H:%M:%S")
 
 
 def fmt_utc_state_ts(epoch: float) -> str:
     return datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def write_rotated_archive(
+    base_dir: str,
+    day: datetime.date,
+    content: str,
+    *,
+    compressed: bool = True,
+    slot: int | None = None,
+) -> str:
+    month_dir = os.path.join(base_dir, "logs", "wazuh", f"{day.year:04d}", WAZUH_MONTHS[day.month - 1])
+    os.makedirs(month_dir, exist_ok=True)
+    suffix = f"-{slot:03d}" if slot is not None else ""
+    ext = ".log.gz" if compressed else ".log"
+    path = os.path.join(month_dir, f"ossec-{day.day:02d}{suffix}{ext}")
+    if compressed:
+        with gzip.open(path, "wt", encoding="utf-8") as fh:
+            fh.write(content)
+    else:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+    return path
 
 
 def build_mock_env(
@@ -269,29 +298,32 @@ def make_run_cmd_mock(
     return fake_run_cmd
 
 
-def make_full_wazuh5_log_fixture(start_ts: float) -> str:
-    """Authentic Wazuh 5.0.0 GA ossec.log fixture verified against wazuh/wazuh@v5.0.0."""
+def make_full_wazuh5_log_fixture(start_ts: float, tz: datetime.tzinfo | None = None) -> str:
+    """Authentic Wazuh 5.0.0 GA ossec.log fixture verified against wazuh/wazuh@v5.0.0 and live Debian 13.8."""
     return "\n".join([
-        f"{fmt_ossec_ts(start_ts + 1)} wazuh-agentd: INFO: Started (pid: 1201).",
-        f"{fmt_ossec_ts(start_ts + 2)} wazuh-logcollector: INFO: Started (pid: 1202).",
-        f"{fmt_ossec_ts(start_ts + 3)} wazuh-logcollector: INFO: Startup completed. Runtime-discovered files will be read from beginning.",
-        f"{fmt_ossec_ts(start_ts + 4)} wazuh-syscheckd: INFO: Started (pid: 1203).",
-        f"{fmt_ossec_ts(start_ts + 4)} wazuh-syscheckd: INFO: (6000): Starting daemon...",
-        f"{fmt_ossec_ts(start_ts + 5)} wazuh-syscheckd: INFO: (6003): Monitoring path: '/etc', with options 'scheduled'.",
-        f"{fmt_ossec_ts(start_ts + 6)} wazuh-syscheckd: INFO: (6008): File integrity monitoring scan started.",
-        f"{fmt_ossec_ts(start_ts + 12)} wazuh-syscheckd: INFO: (6009): File integrity monitoring scan ended.",
-        f"{fmt_ossec_ts(start_ts + 13)} wazuh-syscheckd: INFO: FIM synchronization finished successfully.",
-        f"{fmt_ossec_ts(start_ts + 14)} wazuh-syscheckd: INFO: Starting rootcheck scan.",
-        f"{fmt_ossec_ts(start_ts + 18)} wazuh-syscheckd: INFO: Ending rootcheck scan.",
-        f"{fmt_ossec_ts(start_ts + 20)} wazuh-modulesd: INFO: Started (pid: 1204).",
-        f"{fmt_ossec_ts(start_ts + 21)} wazuh-modulesd:syscollector: INFO: Module started.",
-        f"{fmt_ossec_ts(start_ts + 22)} wazuh-modulesd:syscollector: INFO: Starting evaluation.",
-        f"{fmt_ossec_ts(start_ts + 26)} wazuh-modulesd:syscollector: INFO: Evaluation finished.",
-        f"{fmt_ossec_ts(start_ts + 27)} wazuh-modulesd:syscollector: INFO: Syscollector synchronization process finished successfully.",
-        f"{fmt_ossec_ts(start_ts + 28)} wazuh-modulesd:sca: INFO: Module started.",
-        f"{fmt_ossec_ts(start_ts + 29)} wazuh-modulesd:sca: INFO: Scan started.",
-        f"{fmt_ossec_ts(start_ts + 35)} wazuh-modulesd:sca: INFO: Scan ended.",
-        f"{fmt_ossec_ts(start_ts + 36)} wazuh-modulesd:sca: INFO: SCA synchronization finished successfully.",
+        f"{fmt_ossec_ts(start_ts + 1, tz)} wazuh-agentd: INFO: Started (pid: 1201).",
+        f"{fmt_ossec_ts(start_ts + 2, tz)} wazuh-logcollector: INFO: Started (pid: 1202).",
+        f"{fmt_ossec_ts(start_ts + 3, tz)} wazuh-logcollector: INFO: Startup completed. Runtime-discovered files will be read from beginning.",
+        f"{fmt_ossec_ts(start_ts + 4, tz)} wazuh-rootcheck: INFO: Hidden process check: checking PIDs up to 32768 ('rootcheck.max_pid').",
+        f"{fmt_ossec_ts(start_ts + 4, tz)} wazuh-rootcheck: INFO: Started (pid: 1203).",
+        f"{fmt_ossec_ts(start_ts + 4, tz)} wazuh-syscheckd: INFO: Started (pid: 1203).",
+        f"{fmt_ossec_ts(start_ts + 4, tz)} wazuh-syscheckd: INFO: (6000): Starting daemon...",
+        f"{fmt_ossec_ts(start_ts + 5, tz)} wazuh-syscheckd: INFO: (6003): Monitoring path: '/etc', with options 'scheduled'.",
+        f"{fmt_ossec_ts(start_ts + 6, tz)} wazuh-syscheckd: INFO: (6008): File integrity monitoring scan started.",
+        f"{fmt_ossec_ts(start_ts + 6, tz)} wazuh-rootcheck: INFO: Starting rootcheck scan.",
+        f"{fmt_ossec_ts(start_ts + 12, tz)} wazuh-syscheckd: INFO: (6009): File integrity monitoring scan ended.",
+        f"{fmt_ossec_ts(start_ts + 12, tz)} wazuh-syscheckd: INFO: Starting FIM synchronization.",
+        f"{fmt_ossec_ts(start_ts + 13, tz)} wazuh-syscheckd: INFO: FIM synchronization finished successfully.",
+        f"{fmt_ossec_ts(start_ts + 18, tz)} wazuh-rootcheck: INFO: Rootcheck scan ended.",
+        f"{fmt_ossec_ts(start_ts + 20, tz)} wazuh-modulesd: INFO: Started (pid: 1204).",
+        f"{fmt_ossec_ts(start_ts + 21, tz)} wazuh-modulesd:syscollector: INFO: Module started.",
+        f"{fmt_ossec_ts(start_ts + 22, tz)} wazuh-modulesd:syscollector: INFO: Starting evaluation.",
+        f"{fmt_ossec_ts(start_ts + 26, tz)} wazuh-modulesd:syscollector: INFO: Evaluation finished.",
+        f"{fmt_ossec_ts(start_ts + 27, tz)} wazuh-modulesd:syscollector: INFO: Syscollector synchronization process finished successfully.",
+        f"{fmt_ossec_ts(start_ts + 28, tz)} wazuh-modulesd:sca: INFO: Module started.",
+        f"{fmt_ossec_ts(start_ts + 29, tz)} wazuh-modulesd:sca: INFO: Scan started.",
+        f"{fmt_ossec_ts(start_ts + 35, tz)} wazuh-modulesd:sca: INFO: Scan ended.",
+        f"{fmt_ossec_ts(start_ts + 36, tz)} wazuh-modulesd:sca: INFO: SCA synchronization finished successfully.",
     ]) + "\n"
 
 
@@ -344,18 +376,25 @@ class TestWazuh5Validation(unittest.TestCase):
                 t_checks = report["layers"]["telemetry"]["checks"]
                 self.assertEqual(t_checks["stock_cis_sca_policy"]["status"], "passed")
                 self.assertEqual(t_checks["stock_cis_sca_policy"]["facts"]["policy_file"], expected_sca)
-                for key in (
-                    "sca_telemetry",
-                    "syscollector_telemetry",
-                    "fim_telemetry",
-                    "logcollector_telemetry",
-                    "rootcheck_telemetry",
-                ):
+
+                # Sync-protocol modules confirm delivery via Wazuh sync protocol
+                for key in ("sca_telemetry", "syscollector_telemetry", "fim_telemetry"):
                     self.assertEqual(t_checks[key]["status"], "passed", f"{key} failed on {dist} {ver}")
-                    self.assertEqual(t_checks[key]["facts"]["evidence_level"], "delivery")
+                    self.assertEqual(t_checks[key]["facts"]["evidence_level"], "confirmed_delivery")
+                    self.assertEqual(t_checks[key]["facts"]["delivery_verification"], "sync_protocol")
                     self.assertEqual(
                         t_checks[key]["facts"]["stages"],
-                        {"startup": True, "runtime_activity": True, "data_delivery": True},
+                        {"startup": True, "scan": True, "synchronization": True, "confirmed_delivery": True},
+                    )
+
+                # Endpoint-local event streams verify local collection/scan without claiming Manager receipt
+                for key in ("logcollector_telemetry", "rootcheck_telemetry"):
+                    self.assertEqual(t_checks[key]["status"], "passed", f"{key} failed on {dist} {ver}")
+                    self.assertEqual(t_checks[key]["facts"]["evidence_level"], "scan")
+                    self.assertEqual(t_checks[key]["facts"]["delivery_verification"], "endpoint_local_only")
+                    self.assertEqual(
+                        t_checks[key]["facts"]["stages"],
+                        {"startup": True, "scan": True, "synchronization": False, "confirmed_delivery": False},
                     )
 
     def test_startup_alone_never_passes_as_collection_or_delivery(self):
@@ -365,10 +404,10 @@ class TestWazuh5Validation(unittest.TestCase):
             f"{fmt_ossec_ts(svc_start + 1)} wazuh-agentd: INFO: Started (pid: 2001).",
             f"{fmt_ossec_ts(svc_start + 2)} wazuh-logcollector: INFO: Started (pid: 2002).",
             f"{fmt_ossec_ts(svc_start + 3)} wazuh-logcollector: INFO: Startup completed. Runtime-discovered files will be read from beginning.",
+            f"{fmt_ossec_ts(svc_start + 4)} wazuh-rootcheck: INFO: Started (pid: 2003).",
             f"{fmt_ossec_ts(svc_start + 4)} wazuh-syscheckd: INFO: Started (pid: 2003).",
             f"{fmt_ossec_ts(svc_start + 4)} wazuh-syscheckd: INFO: (6000): Starting daemon...",
             f"{fmt_ossec_ts(svc_start + 5)} wazuh-syscheckd: INFO: (6003): Monitoring path: '/etc', with options 'scheduled'.",
-            f"{fmt_ossec_ts(svc_start + 6)} wazuh-syscheckd: INFO: Starting rootcheck real-time monitoring.",
             f"{fmt_ossec_ts(svc_start + 7)} wazuh-modulesd: INFO: Started (pid: 2004).",
             f"{fmt_ossec_ts(svc_start + 8)} wazuh-modulesd:syscollector: INFO: Module started.",
             f"{fmt_ossec_ts(svc_start + 9)} wazuh-modulesd:sca: INFO: Module started.",
@@ -396,57 +435,256 @@ class TestWazuh5Validation(unittest.TestCase):
             ):
                 self.assertEqual(t_checks[key]["status"], "unavailable", f"{key} must not pass on startup alone")
                 self.assertEqual(t_checks[key]["facts"]["evidence_level"], "startup")
-                self.assertTrue(t_checks[key]["facts"]["stages"]["startup"])
-                self.assertFalse(t_checks[key]["facts"]["stages"]["runtime_activity"])
-                self.assertFalse(t_checks[key]["facts"]["stages"]["data_delivery"])
+                self.assertEqual(
+                    t_checks[key]["facts"]["stages"],
+                    {"startup": True, "scan": False, "synchronization": False, "confirmed_delivery": False},
+                )
 
-    def test_distinguishes_runtime_activity_from_data_delivery(self):
+    def test_distinguishes_scan_synchronization_and_confirmed_delivery_and_never_claims_receipt_from_local_counters(self):
         now = 1798400000.0
         svc_start = now - 300.0
-        runtime_only_log = "\n".join([
+        # SCA: scan only (no sync yet)
+        # Syscollector: scan + nothing-to-send sync (no confirmed delta delivery)
+        # FIM: nothing-to-send sync ONLY (no scan in window, no confirmed delta delivery)
+        # Logcollector + Rootcheck: local collection/scan with high msg_count + connected (must STILL have confirmed_delivery=False)
+        mixed_log = "\n".join([
             f"{fmt_ossec_ts(svc_start + 1)} wazuh-logcollector: INFO: Started (pid: 2102).",
             f"{fmt_ossec_ts(svc_start + 2)} wazuh-logcollector: INFO: Startup completed.",
+            f"{fmt_ossec_ts(svc_start + 3)} wazuh-rootcheck: INFO: Started (pid: 2103).",
             f"{fmt_ossec_ts(svc_start + 3)} wazuh-syscheckd: INFO: Started (pid: 2103).",
-            f"{fmt_ossec_ts(svc_start + 4)} wazuh-syscheckd: INFO: (6008): File integrity monitoring scan started.",
-            f"{fmt_ossec_ts(svc_start + 5)} wazuh-syscheckd: INFO: (6009): File integrity monitoring scan ended.",
-            f"{fmt_ossec_ts(svc_start + 6)} wazuh-syscheckd: INFO: Starting rootcheck scan.",
-            f"{fmt_ossec_ts(svc_start + 7)} wazuh-modulesd: INFO: Started (pid: 2104).",
-            f"{fmt_ossec_ts(svc_start + 8)} wazuh-modulesd:syscollector: INFO: Starting evaluation.",
-            f"{fmt_ossec_ts(svc_start + 9)} wazuh-modulesd:syscollector: INFO: Evaluation finished.",
-            f"{fmt_ossec_ts(svc_start + 10)} wazuh-modulesd:sca: INFO: Scan started.",
-            f"{fmt_ossec_ts(svc_start + 11)} wazuh-modulesd:sca: INFO: Scan ended.",
+            f"{fmt_ossec_ts(svc_start + 4)} wazuh-syscheckd: INFO: Starting FIM synchronization.",
+            f"{fmt_ossec_ts(svc_start + 5)} wazuh-syscheckd: INFO: FIM synchronization finished: nothing to send.",
+            f"{fmt_ossec_ts(svc_start + 6)} wazuh-rootcheck: INFO: Starting rootcheck scan.",
+            f"{fmt_ossec_ts(svc_start + 7)} wazuh-rootcheck: INFO: Rootcheck scan ended.",
+            f"{fmt_ossec_ts(svc_start + 8)} wazuh-modulesd: INFO: Started (pid: 2104).",
+            f"{fmt_ossec_ts(svc_start + 9)} wazuh-modulesd:syscollector: INFO: Starting evaluation.",
+            f"{fmt_ossec_ts(svc_start + 10)} wazuh-modulesd:syscollector: INFO: Evaluation finished.",
+            f"{fmt_ossec_ts(svc_start + 11)} wazuh-modulesd:syscollector: INFO: Syscollector synchronization process finished: nothing to send.",
+            f"{fmt_ossec_ts(svc_start + 12)} wazuh-modulesd:sca: INFO: Scan started.",
+            f"{fmt_ossec_ts(svc_start + 13)} wazuh-modulesd:sca: INFO: Scan ended.",
         ]) + "\n"
 
         with tempfile.TemporaryDirectory() as tmp:
-            # Default require_delivery=False: runtime_activity passes but explicitly sets data_delivery=False
             cfg_default = build_mock_env(
                 tmp,
-                ossec_log=runtime_only_log,
-                logcollector_state=make_logcollector_state_fixture(now - 20, events=5, bytes_read=500),
-                agent_msg_count="0",
+                ossec_log=mixed_log,
+                logcollector_state=make_logcollector_state_fixture(now - 20, events=25, bytes_read=3500, drops=0),
+                agent_msg_count="9999",
                 require_delivery=False,
                 reference_now_epoch=now,
                 service_start_epoch=svc_start,
             )
             with mock.patch.object(self.mod, "run_cmd", side_effect=make_run_cmd_mock()):
-                rep_default = self.mod.build_report(cfg_default)
+                rep = self.mod.build_report(cfg_default)
 
-            for key in ("sca_telemetry", "syscollector_telemetry", "fim_telemetry", "logcollector_telemetry", "rootcheck_telemetry"):
-                chk = rep_default["layers"]["telemetry"]["checks"][key]
-                self.assertEqual(chk["status"], "passed")
-                self.assertEqual(chk["facts"]["evidence_level"], "runtime_activity")
-                self.assertTrue(chk["facts"]["stages"]["runtime_activity"])
-                self.assertFalse(chk["facts"]["stages"]["data_delivery"])
+            t = rep["layers"]["telemetry"]["checks"]
+            # SCA: scan only
+            self.assertEqual(t["sca_telemetry"]["status"], "passed")
+            self.assertEqual(t["sca_telemetry"]["facts"]["evidence_level"], "scan")
+            self.assertEqual(
+                t["sca_telemetry"]["facts"]["stages"],
+                {"startup": True, "scan": True, "synchronization": False, "confirmed_delivery": False},
+            )
+            # Syscollector: scan + sync (nothing to send), NOT confirmed_delivery
+            self.assertEqual(t["syscollector_telemetry"]["status"], "passed")
+            self.assertEqual(t["syscollector_telemetry"]["facts"]["evidence_level"], "synchronization")
+            self.assertEqual(
+                t["syscollector_telemetry"]["facts"]["stages"],
+                {"startup": True, "scan": True, "synchronization": True, "confirmed_delivery": False},
+            )
+            # FIM: sync (nothing to send) without scan, NOT confirmed_delivery
+            self.assertEqual(t["fim_telemetry"]["status"], "passed")
+            self.assertEqual(t["fim_telemetry"]["facts"]["evidence_level"], "synchronization")
+            self.assertEqual(
+                t["fim_telemetry"]["facts"]["stages"],
+                {"startup": True, "scan": False, "synchronization": True, "confirmed_delivery": False},
+            )
+            # Logcollector & Rootcheck: NEVER claim confirmed_delivery even with msg_count=9999 & connected
+            for key in ("logcollector_telemetry", "rootcheck_telemetry"):
+                self.assertEqual(t[key]["status"], "passed")
+                self.assertEqual(t[key]["facts"]["evidence_level"], "scan")
+                self.assertFalse(t[key]["facts"]["stages"]["confirmed_delivery"])
 
-            # Strict require_delivery=True: runtime_activity without delivery becomes unavailable
+            # Strict require_telemetry_delivery=True: ALL five must be unavailable because none has confirmed Manager receipt
             cfg_strict = dict(cfg_default, require_telemetry_delivery=True)
             with mock.patch.object(self.mod, "run_cmd", side_effect=make_run_cmd_mock()):
                 rep_strict = self.mod.build_report(cfg_strict)
 
             for key in ("sca_telemetry", "syscollector_telemetry", "fim_telemetry", "logcollector_telemetry", "rootcheck_telemetry"):
-                chk = rep_strict["layers"]["telemetry"]["checks"][key]
-                self.assertEqual(chk["status"], "unavailable")
-                self.assertEqual(chk["facts"]["evidence_level"], "runtime_activity")
+                self.assertEqual(rep_strict["layers"]["telemetry"]["checks"][key]["status"], "unavailable")
+
+    def test_midnight_log_rotation_recovers_compressed_gz_evidence(self):
+        """Reproduce live Debian 13.8 midnight rotation: Dec 27 14:18 archived in ossec-27.log.gz, checked Dec 28 06:34."""
+        tz = ZoneInfo("UTC") if ZoneInfo is not None else datetime.timezone.utc
+        svc_start = datetime.datetime(2026, 12, 27, 14, 18, 31, tzinfo=tz).timestamp()
+        now = datetime.datetime(2026, 12, 28, 6, 34, 0, tzinfo=tz).timestamp()
+
+        dec27_archive_log = (
+            f"2026/12/27 14:18:27 wazuh-syscheckd: INFO: (1756): Shutdown received. Releasing resources.\n"
+            f"2026/12/27 14:18:27 wazuh-syscheckd: INFO: (1225): SIGNAL [(15)-(Terminated)] Received. Exit Cleaning...\n"
+            + make_full_wazuh5_log_fixture(svc_start, tz=tz)
+            + "2026/12/27 23:58:43 wazuh-syscheckd: INFO: Starting FIM synchronization.\n"
+            + "2026/12/27 23:58:43 wazuh-syscheckd: INFO: FIM synchronization finished: nothing to send.\n"
+        )
+        # Current Dec 28 ossec.log only has post-midnight nothing-to-send sync lines (no scans or rootcheck!)
+        dec28_current_log = (
+            "2026/12/28 06:28:43 wazuh-syscheckd: INFO: Starting FIM synchronization.\n"
+            "2026/12/28 06:28:43 wazuh-syscheckd: INFO: FIM synchronization finished: nothing to send.\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = build_mock_env(
+                tmp,
+                os_dist="Debian",
+                os_ver="13.8",
+                os_major="13",
+                ossec_log=dec28_current_log,
+                logcollector_state=make_logcollector_state_fixture(now - 30, events=14, bytes_read=1820),
+                reference_now_epoch=now,
+                service_start_epoch=svc_start,
+            )
+            cfg["endpoint_timezone"] = "UTC"
+            write_rotated_archive(tmp, datetime.date(2026, 12, 27), dec27_archive_log, compressed=True)
+
+            with mock.patch.object(self.mod, "run_cmd", side_effect=make_run_cmd_mock()):
+                report = self.mod.build_report(cfg)
+
+            self.assertEqual(report["overall_status"], "passed")
+            self.assertIn("logs/wazuh/2026/Dec/ossec-27.log.gz", report["log_sources"]["archives_scanned"])
+
+            t = report["layers"]["telemetry"]["checks"]
+            # FIM recovered scan + confirmed delivery from ossec-27.log.gz + sync from ossec.log
+            self.assertEqual(t["fim_telemetry"]["status"], "passed")
+            self.assertEqual(t["fim_telemetry"]["facts"]["evidence_level"], "confirmed_delivery")
+            self.assertEqual(
+                t["fim_telemetry"]["facts"]["stages"],
+                {"startup": True, "scan": True, "synchronization": True, "confirmed_delivery": True},
+            )
+            # Rootcheck recovered `wazuh-rootcheck: INFO: Rootcheck scan ended.` from ossec-27.log.gz
+            self.assertEqual(t["rootcheck_telemetry"]["status"], "passed")
+            self.assertEqual(t["rootcheck_telemetry"]["facts"]["evidence_level"], "scan")
+            self.assertFalse(t["rootcheck_telemetry"]["facts"]["stages"]["confirmed_delivery"])
+            # SCA & Syscollector recovered confirmed delivery from ossec-27.log.gz
+            self.assertEqual(t["sca_telemetry"]["facts"]["evidence_level"], "confirmed_delivery")
+            self.assertEqual(t["syscollector_telemetry"]["facts"]["evidence_level"], "confirmed_delivery")
+
+    @unittest.skipIf(ZoneInfo is None, "zoneinfo unavailable")
+    def test_endpoint_timezone_midnight_boundary_uses_local_date(self):
+        """At 2026-12-28 00:15 Asia/Damascus (still Dec 27 21:15 UTC), rotated Dec 27 local archive must be found."""
+        tz = ZoneInfo("Asia/Damascus")
+        svc_start = datetime.datetime(2026, 12, 27, 22, 0, 0, tzinfo=tz).timestamp()
+        now = datetime.datetime(2026, 12, 28, 0, 15, 0, tzinfo=tz).timestamp()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = build_mock_env(
+                tmp,
+                ossec_log="2026/12/28 00:10:00 wazuh-syscheckd: INFO: FIM synchronization finished: nothing to send.\n",
+                logcollector_state=make_logcollector_state_fixture(now - 20, events=5, bytes_read=400),
+                reference_now_epoch=now,
+                service_start_epoch=svc_start,
+            )
+            cfg["endpoint_timezone"] = "Asia/Damascus"
+            write_rotated_archive(tmp, datetime.date(2026, 12, 27), make_full_wazuh5_log_fixture(svc_start, tz=tz), compressed=True)
+
+            with mock.patch.object(self.mod, "run_cmd", side_effect=make_run_cmd_mock()):
+                report = self.mod.build_report(cfg)
+
+            self.assertEqual(report["overall_status"], "passed")
+            self.assertIn("logs/wazuh/2026/Dec/ossec-27.log.gz", report["log_sources"]["archives_scanned"])
+            self.assertEqual(report["layers"]["telemetry"]["checks"]["sca_telemetry"]["facts"]["evidence_level"], "confirmed_delivery")
+            self.assertEqual(report["layers"]["telemetry"]["checks"]["rootcheck_telemetry"]["status"], "passed")
+
+    def test_multi_rotation_ordering_symlink_skip_and_corrupt_gz_safety(self):
+        tz = ZoneInfo("UTC") if ZoneInfo is not None else datetime.timezone.utc
+        old_start = datetime.datetime(2026, 12, 27, 10, 0, 0, tzinfo=tz).timestamp()
+        new_start = datetime.datetime(2026, 12, 27, 20, 0, 0, tzinfo=tz).timestamp()
+        now = datetime.datetime(2026, 12, 28, 2, 0, 0, tzinfo=tz).timestamp()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Base slot ossec-27.log.gz has OLD pre-restart full delivery
+            write_rotated_archive(tmp, datetime.date(2026, 12, 27), make_full_wazuh5_log_fixture(old_start, tz=tz), compressed=True)
+            # Slot -001 has a LATER restart with startup only (must invalidate base slot!)
+            slot1_log = (
+                f"{fmt_ossec_ts(new_start + 1, tz)} wazuh-syscheckd: INFO: Started (pid: 7777).\n"
+                f"{fmt_ossec_ts(new_start + 1, tz)} wazuh-rootcheck: INFO: Started (pid: 7777).\n"
+                f"{fmt_ossec_ts(new_start + 2, tz)} wazuh-modulesd: INFO: Started (pid: 7778).\n"
+                f"{fmt_ossec_ts(new_start + 2, tz)} wazuh-modulesd:sca: INFO: Module started.\n"
+            )
+            write_rotated_archive(tmp, datetime.date(2026, 12, 27), slot1_log, compressed=True, slot=1)
+
+            # Corrupt .gz in slot -002 must NOT crash validator
+            month_dir = os.path.join(tmp, "logs", "wazuh", "2026", "Dec")
+            with open(os.path.join(month_dir, "ossec-27-002.log.gz"), "wb") as fh:
+                fh.write(b"NOT_VALID_GZIP_BYTES")
+
+            # Symlink in slot -003 must be skipped safely
+            rogue = os.path.join(tmp, "rogue.log")
+            with open(rogue, "w", encoding="utf-8") as fh:
+                fh.write(make_full_wazuh5_log_fixture(new_start + 10, tz=tz))
+            os.symlink(rogue, os.path.join(month_dir, "ossec-27-003.log"))
+
+            cfg = build_mock_env(
+                tmp,
+                ossec_log="",
+                logcollector_state=make_logcollector_state_fixture(now - 10, events=5, bytes_read=500),
+                reference_now_epoch=now,
+                service_start_epoch=new_start,
+            )
+            cfg["endpoint_timezone"] = "UTC"
+
+            with mock.patch.object(self.mod, "run_cmd", side_effect=make_run_cmd_mock()):
+                report = self.mod.build_report(cfg)
+
+            t = report["layers"]["telemetry"]["checks"]
+            # Pre-restart base slot was invalidated by slot-001 restart, and symlink slot-003 was skipped!
+            self.assertEqual(t["sca_telemetry"]["status"], "unavailable")
+            self.assertEqual(t["sca_telemetry"]["facts"]["evidence_level"], "startup")
+            self.assertTrue(t["sca_telemetry"]["facts"]["stale_evidence_detected"])
+            self.assertEqual(t["fim_telemetry"]["status"], "unavailable")
+            self.assertTrue(t["fim_telemetry"]["facts"]["stale_evidence_detected"])
+            self.assertNotIn("logs/wazuh/2026/Dec/ossec-27-003.log", report["log_sources"]["archives_scanned"])
+
+    def test_archived_stale_and_post_restart_evidence_rejected(self):
+        """Archived logs older than telemetry_max_age_seconds must be rejected as stale, and older calendar days skipped."""
+        tz = ZoneInfo("UTC") if ZoneInfo is not None else datetime.timezone.utc
+        now = datetime.datetime(2026, 12, 28, 6, 0, 0, tzinfo=tz).timestamp()
+
+        # 1. Yesterday's archive (Dec 27 02:00 UTC) is 28h old (> 24h max_age): scanned, marked freshness='stale'
+        expired_yesterday_ts = datetime.datetime(2026, 12, 27, 2, 0, 0, tzinfo=tz).timestamp()
+        with tempfile.TemporaryDirectory() as tmp:
+            write_rotated_archive(
+                tmp,
+                datetime.date(2026, 12, 27),
+                make_full_wazuh5_log_fixture(expired_yesterday_ts, tz=tz),
+                compressed=True,
+            )
+            # Also place a 2-day-old archive (Dec 26) to verify bounded archive lookup skips out-of-window days
+            older_ts = datetime.datetime(2026, 12, 26, 20, 0, 0, tzinfo=tz).timestamp()
+            write_rotated_archive(
+                tmp,
+                datetime.date(2026, 12, 26),
+                make_full_wazuh5_log_fixture(older_ts, tz=tz),
+                compressed=True,
+            )
+            cfg = build_mock_env(
+                tmp,
+                ossec_log="",
+                logcollector_state=make_logcollector_state_fixture(expired_yesterday_ts + 60, events=20, bytes_read=2000),
+                telemetry_max_age_seconds=86400,
+                reference_now_epoch=now,
+                service_start_epoch=None,
+            )
+            cfg["endpoint_timezone"] = "UTC"
+
+            with mock.patch.object(self.mod, "run_cmd", side_effect=make_run_cmd_mock()):
+                report = self.mod.build_report(cfg)
+
+            self.assertIn("logs/wazuh/2026/Dec/ossec-27.log.gz", report["log_sources"]["archives_scanned"])
+            self.assertNotIn("logs/wazuh/2026/Dec/ossec-26.log.gz", report["log_sources"]["archives_scanned"])
+            t = report["layers"]["telemetry"]["checks"]
+            for key in ("sca_telemetry", "syscollector_telemetry", "fim_telemetry", "logcollector_telemetry", "rootcheck_telemetry"):
+                self.assertEqual(t[key]["status"], "unavailable", f"{key} must reject 28h-old archived evidence")
+                self.assertEqual(t[key]["facts"]["freshness"], "stale")
 
     def test_rejects_placeholder_and_loopback_manager_endpoints(self):
         invalid_endpoints = (
@@ -518,6 +756,7 @@ class TestWazuh5Validation(unittest.TestCase):
             + f"{fmt_ossec_ts(old_ts + 50)} wazuh-agentd: ERROR: Error reading XML file 'etc/shared/agent.conf'\n"
             + f"{fmt_ossec_ts(svc_start + 1)} wazuh-agentd: INFO: Started (pid: 9001).\n"
             + f"{fmt_ossec_ts(svc_start + 2)} wazuh-logcollector: INFO: Started (pid: 9002).\n"
+            + f"{fmt_ossec_ts(svc_start + 3)} wazuh-rootcheck: INFO: Started (pid: 9003).\n"
             + f"{fmt_ossec_ts(svc_start + 3)} wazuh-syscheckd: INFO: Started (pid: 9003).\n"
             + f"{fmt_ossec_ts(svc_start + 4)} wazuh-modulesd: INFO: Started (pid: 9004).\n"
         )
@@ -621,7 +860,7 @@ class TestWazuh5Validation(unittest.TestCase):
                 for key in ("sca_telemetry", "syscollector_telemetry", "fim_telemetry", "logcollector_telemetry", "rootcheck_telemetry"):
                     self.assertEqual(t_checks[key]["status"], "unavailable")
                     self.assertFalse(t_checks[key]["facts"]["agent_connected"])
-                    self.assertFalse(t_checks[key]["facts"]["stages"]["data_delivery"])
+                    self.assertFalse(t_checks[key]["facts"]["stages"]["confirmed_delivery"])
 
     def test_safe_inconsistent_identity_states(self):
         now = 1798400000.0
