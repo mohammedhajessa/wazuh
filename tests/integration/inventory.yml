@@ -1,0 +1,148 @@
+---
+# Synthetic local inventory for real Ansible OS detection & inventory classification integration tests.
+# Uses connection=local with zero SSH/network requirements so it runs identically on the
+# Ansible Controller (fleet) and in CI / dev environments.
+#
+# Run with:
+#   ansible-playbook -i tests/integration/inventory.yml tests/integration/test_os_detection.yml
+
+all:
+  vars:
+    ansible_connection: local
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+  children:
+    os_detection_pass:
+      vars:
+        expect_pass: true
+      hosts:
+        sim-debian13-8:
+          sim_group_var_file: "debian13.yml"
+          sim_facts:
+            distribution: "Debian"
+            distribution_version: "13.8"
+            distribution_major_version: "13"
+            architecture: "x86_64"
+        sim-debian13-0:
+          sim_group_var_file: "debian13.yml"
+          sim_facts:
+            distribution: "Debian"
+            distribution_version: "13.0"
+            distribution_major_version: "13"
+            architecture: "x86_64"
+        sim-debian13-plain:
+          sim_group_var_file: "debian13.yml"
+          sim_facts:
+            distribution: "Debian"
+            distribution_version: "13"
+            distribution_major_version: "13"
+            architecture: "aarch64"
+        sim-debian13-legacy-var:
+          sim_group_var_file: ""
+          soc5_expected_os_distribution: "Debian"
+          soc5_expected_os_version: "13"
+          sim_facts:
+            distribution: "Debian"
+            distribution_version: "13.8"
+            distribution_major_version: "13"
+            architecture: "x86_64"
+        sim-ubuntu24-04:
+          sim_group_var_file: "ubuntu24.yml"
+          sim_facts:
+            distribution: "Ubuntu"
+            distribution_version: "24.04"
+            distribution_major_version: "24"
+            architecture: "x86_64"
+        sim-ubuntu26-04:
+          sim_group_var_file: "ubuntu26.yml"
+          sim_facts:
+            distribution: "Ubuntu"
+            distribution_version: "26.04"
+            distribution_major_version: "26"
+            architecture: "x86_64"
+
+    os_detection_fail:
+      vars:
+        expect_pass: false
+      hosts:
+        sim-debian12-9-unsupported:
+          sim_group_var_file: "debian13.yml"
+          expected_fail_substring: "Unsupported"
+          sim_facts:
+            distribution: "Debian"
+            distribution_version: "12.9"
+            distribution_major_version: "12"
+            architecture: "x86_64"
+        sim-debian14-0-unsupported:
+          sim_group_var_file: "debian13.yml"
+          expected_fail_substring: "Unsupported"
+          sim_facts:
+            distribution: "Debian"
+            distribution_version: "14.0"
+            distribution_major_version: "14"
+            architecture: "x86_64"
+        sim-ubuntu24-10-unsupported:
+          sim_group_var_file: "ubuntu24.yml"
+          expected_fail_substring: "Unsupported"
+          sim_facts:
+            distribution: "Ubuntu"
+            distribution_version: "24.10"
+            distribution_major_version: "24"
+            architecture: "x86_64"
+        sim-ubuntu22-04-unsupported:
+          sim_group_var_file: "ubuntu24.yml"
+          expected_fail_substring: "Unsupported"
+          sim_facts:
+            distribution: "Ubuntu"
+            distribution_version: "22.04"
+            distribution_major_version: "22"
+            architecture: "x86_64"
+        sim-ubuntu26-10-unsupported:
+          sim_group_var_file: "ubuntu26.yml"
+          expected_fail_substring: "Unsupported"
+          sim_facts:
+            distribution: "Ubuntu"
+            distribution_version: "26.10"
+            distribution_major_version: "26"
+            architecture: "x86_64"
+        sim-rocky9-4-unsupported:
+          sim_group_var_file: ""
+          expected_fail_substring: "Unsupported"
+          sim_facts:
+            distribution: "Rocky"
+            distribution_version: "9.4"
+            distribution_major_version: "9"
+            architecture: "x86_64"
+        sim-debian13-in-ubuntu24-mismatch:
+          sim_group_var_file: "ubuntu24.yml"
+          expected_fail_substring: "Inventory OS group mismatch"
+          sim_facts:
+            distribution: "Debian"
+            distribution_version: "13.8"
+            distribution_major_version: "13"
+            architecture: "x86_64"
+        sim-ubuntu24-in-debian13-mismatch:
+          sim_group_var_file: "debian13.yml"
+          expected_fail_substring: "Inventory OS group mismatch"
+          sim_facts:
+            distribution: "Ubuntu"
+            distribution_version: "24.04"
+            distribution_major_version: "24"
+            architecture: "x86_64"
+        sim-ubuntu26-in-ubuntu24-mismatch:
+          sim_group_var_file: "ubuntu24.yml"
+          expected_fail_substring: "Inventory OS group mismatch"
+          sim_facts:
+            distribution: "Ubuntu"
+            distribution_version: "26.04"
+            distribution_major_version: "26"
+            architecture: "x86_64"
+        sim-dual-group-conflict:
+          sim_group_var_file: "ubuntu24.yml"
+          soc5_expected_os_major_version: "13"
+          expected_fail_substring: "Inventory OS group mismatch"
+          sim_facts:
+            distribution: "Ubuntu"
+            distribution_version: "24.04"
+            distribution_major_version: "24"
+            architecture: "x86_64"

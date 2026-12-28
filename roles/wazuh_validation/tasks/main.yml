@@ -1,0 +1,107 @@
+---
+# SOC5-ANSIBLE — Strictly Read-Only 5-Layer Wazuh 5.0.0 Validation Role
+#
+# Strict guarantees:
+# - 100% read-only on target endpoints (zero writes, zero temp files, zero service restarts).
+# - Safe in --check mode (runs identical read-only probes with check_mode: false).
+# - Reusable standalone (playbooks/validate.yml) or after install/configure/feature/tool roles.
+# - Produces structured per-host fact `wazuh_validation_report` distinguishing:
+#   passed | failed | disabled | not_applicable | unavailable.
+
+- name: Validate | Run OS support and inventory OS group classification checks
+  ansible.builtin.import_tasks: os_check.yml
+
+- name: Validate | Build non-secret 5-layer validation parameter payload
+  ansible.builtin.set_fact:
+    wazuh_validation_payload:
+      host: "{{ inventory_hostname }}"
+      os_distribution: "{{ ansible_facts['distribution'] }}"
+      os_version: "{{ ansible_facts['distribution_version'] }}"
+      os_major_version: "{{ ansible_facts['distribution_major_version'] }}"
+      arch: "{{ ansible_facts['architecture'] }}"
+      base_dir: "{{ wazuh_agent_base_dir }}"
+      state_file: "{{ wazuh_agent_state_file }}"
+      identity_files: "{{ wazuh_agent_identity_files }}"
+      expected_version: "{{ wazuh_validation_expected_version }}"
+      require_enrolled: "{{ wazuh_validation_require_enrolled | bool }}"
+      require_apt_protection: "{{ wazuh_validation_require_apt_protection | bool }}"
+      expected_local_internal_options: "{{ wazuh_validation_expected_local_internal_options }}"
+      expected_manager_address: "{{ wazuh_validation_expected_manager_address }}"
+      connect_retries: "{{ wazuh_validation_connect_retries | int }}"
+      connect_delay: "{{ wazuh_validation_connect_delay | int }}"
+      check_telemetry: "{{ wazuh_validation_check_telemetry | bool }}"
+      telemetry_max_age_seconds: "{{ wazuh_validation_telemetry_max_age_seconds | int }}"
+      telemetry_max_archive_days: "{{ wazuh_validation_telemetry_max_archive_days | int }}"
+      telemetry_max_archive_files: "{{ wazuh_validation_telemetry_max_archive_files | int }}"
+      telemetry_max_archive_bytes: "{{ wazuh_validation_telemetry_max_archive_bytes | int }}"
+      require_telemetry_delivery: "{{ wazuh_validation_require_telemetry_delivery | bool }}"
+      fail_on_unavailable: "{{ wazuh_validation_fail_on_unavailable | bool }}"
+
+- name: Validate | Execute read-only 5-layer Wazuh 5.0.0 validator on endpoint
+  ansible.builtin.script:
+    cmd: >-
+      validate_wazuh_agent.py
+      --config-b64 "{{ wazuh_validation_payload | to_json | b64encode }}"
+    executable: "{{ ansible_facts['python']['executable'] }}"
+  become: true
+  check_mode: false
+  changed_when: false
+  register: wazuh_validation_raw
+
+- name: Validate | Parse structured per-host 5-layer validation report
+  ansible.builtin.set_fact:
+    wazuh_validation_report: "{{ wazuh_validation_raw.stdout | from_json }}"
+
+- name: Validate | Build concise per-host validation overview
+  ansible.builtin.set_fact:
+    wazuh_validation_summary:
+      host: "{{ wazuh_validation_report.host }}"
+      os: "{{ wazuh_validation_report.os }}"
+      arch: "{{ wazuh_validation_report.arch }}"
+      identity_state: "{{ wazuh_validation_report.identity_state }}"
+      overall_status: "{{ wazuh_validation_report.overall_status }}"
+      counts: "{{ wazuh_validation_report.counts }}"
+      layer_statuses:
+        package: "{{ wazuh_validation_report.layers.package.status }}"
+        identity: "{{ wazuh_validation_report.layers.identity.status }}"
+        service: "{{ wazuh_validation_report.layers.service.status }}"
+        config: "{{ wazuh_validation_report.layers.config.status }}"
+        telemetry: "{{ wazuh_validation_report.layers.telemetry.status }}"
+
+- name: Validate | Display concise per-host validation summary
+  ansible.builtin.debug:
+    var: wazuh_validation_summary
+
+- name: Validate | Display detailed 5-layer check breakdown
+  ansible.builtin.debug:
+    var: wazuh_validation_report.layers
+  when: wazuh_validation_verbose_output | bool
+
+- name: Validate | Write structured JSON report on Controller when enabled
+  delegate_to: localhost
+  become: false
+  when: wazuh_validation_write_report | bool
+  block:
+    - name: Validate | Ensure Controller report directory exists
+      ansible.builtin.file:
+        path: "{{ wazuh_validation_report_dir }}"
+        state: directory
+        mode: "0750"
+      run_once: true
+
+    - name: Validate | Save per-host validation JSON report on Controller
+      ansible.builtin.copy:
+        content: "{{ wazuh_validation_report | to_nice_json }}\n"
+        dest: "{{ wazuh_validation_report_dir }}/{{ inventory_hostname }}.json"
+        mode: "0640"
+
+- name: Validate | Enforce failure gate when validation reported failed checks
+  ansible.builtin.fail:
+    msg: >-
+      Wazuh 5.0.0 5-layer validation FAILED on {{ inventory_hostname }}:
+      overall_status={{ wazuh_validation_report.overall_status }},
+      counts={{ wazuh_validation_report.counts }},
+      layer_statuses={{ wazuh_validation_summary.layer_statuses }}.
+  when:
+    - wazuh_validation_fail_on_errors | bool
+    - wazuh_validation_report.overall_status == 'failed'

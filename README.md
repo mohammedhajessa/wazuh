@@ -17,13 +17,14 @@ Single-tree Ansible automation project for installing, enrolling, configuring, u
 | `inventory/` (`hosts.yml`, disjoint `group_vars/`) | **Implemented** | Single multi-dimensional inventory (`servers`/`workstations`, `ubuntu24`/`26`/`debian13`, `staging`/`production`/`pilot`) |
 | `inventory/group_vars/all/authentication.yml` | **Implemented** | Isolated SSH cert auth using existing endpoint account (`test` in lab); ready for IAM swap |
 | `scripts/verify-lab-access.sh` | **Implemented** | Proves certificate-specific SSH auth (client debug + server sshd log), Python 3, `sudo`, and Ansible ping |
-| `roles/precheck/` & `playbooks/precheck.yml` | **Implemented** | Read-only, `--check`-safe precheck covering OS/arch, Python, sudo, tools, disk, APT sources, 4-file Wazuh identity state, and optional Manager `1517/TCP` |
+| `roles/precheck/` & `playbooks/precheck.yml` | **Verified** | Read-only, `--check`-safe precheck covering OS/arch (Debian 13.x major-version match, exact Ubuntu 24.04/26.04), Python, sudo, tools, disk, APT sources, 4-file Wazuh identity state, and optional Manager `1517/TCP` |
 | `docs/CONFIGURATION-OWNERSHIP.md` | **Implemented** | Verified Wazuh 5.0.0 Manager vs. Ansible ownership matrix (prerequisite before local config role) |
-| `playbooks/install.yml` (`wazuh_install`, `wazuh_enrollment`) | **Implemented** | Offline DEB transfer + official `v5.0.0` `_gpgbuilder` signature verifier + token-driven `--token-file` enrollment (token = single source of truth) |
-| `playbooks/configure.yml` (`wazuh_local_config`) | Next | Scoped local-only settings per `docs/CONFIGURATION-OWNERSHIP.md` with staged validation + backup/rollback |
+| `playbooks/install.yml` (`wazuh_install`, `wazuh_enrollment`) | **Verified** | Offline DEB transfer + official `v5.0.0` `_gpgbuilder` signature verifier + token-driven `--token-file` enrollment (token = single source of truth); verified on Ubuntu 24.04, Ubuntu 26.04, and Debian 13.x |
+| `playbooks/validate.yml` (`wazuh_validation`) | **Verified** | Strictly read-only 5-layer validation (package, identity, service/daemons, config/drift, 4-stage telemetry with bounded daily rotated `.log.gz` recovery) distinguishing `passed`, `failed`, `disabled`, `not_applicable`, and `unavailable` |
+| `tests/` (`test_*.py`, `tests/integration/`) | **Verified** | 23 Python unit tests + real Ansible integration regression suites covering OS detection, 5-layer validation, midnight `.log.gz` rotation, stale evidence, disconnected/inconsistent states, and read-only guarantees |
+| `playbooks/configure.yml` (`wazuh_local_config`) | Next *(pending scope approval)* | Scoped local-only settings per `docs/CONFIGURATION-OWNERSHIP.md` with staged validation + backup/rollback |
 | `playbooks/features.yml` | Planned | Modular optional agent-side feature roles (only when Manager cannot own them centrally) |
 | `playbooks/tools.yml` | Planned | Modular external tool roles (add/update/remove lifecycle using existing Nexus APT) |
-| `playbooks/validate.yml` (`wazuh_validation`) | Planned | Bounded-retry verification of package, 4-file identity, service, connection, and telemetry |
 | `playbooks/site.yml` | Planned | End-to-end orchestration playbook composing the modular lifecycle playbooks |
 
 ---
@@ -32,18 +33,18 @@ Single-tree Ansible automation project for installing, enrolling, configuring, u
 
 ```text
 playbooks/
-├── site.yml          # Full orchestrated lifecycle
-├── precheck.yml      # [IMPLEMENTED] Read-only endpoint & identity precheck
-├── install.yml       # [IMPLEMENTED] Offline verified DEB install + token-driven enrollment
-├── configure.yml     # [NEXT] Scoped local configuration add/update/remove
+├── site.yml          # [PLANNED] Full orchestrated lifecycle
+├── precheck.yml      # [VERIFIED] Read-only endpoint & identity precheck
+├── install.yml       # [VERIFIED] Offline verified DEB install + token-driven enrollment
+├── configure.yml     # [NEXT] Scoped local configuration add/update/remove (pending scope approval)
 ├── features.yml      # [PLANNED] Modular local feature add/update/remove
 ├── tools.yml         # [PLANNED] Modular external tool add/update/remove
-└── validate.yml      # [PLANNED] End-to-end post-change & drift validation
+└── validate.yml      # [VERIFIED] Read-only 5-layer post-change & drift validation
 ```
 
 ---
 
-## Quickstart on Lab Controller (`fleet` → `192.168.123.166`)
+## Quickstart on Lab Controller (`fleet`)
 
 ### 1. Lab Access Verification (SSH Certificate + Sudo + Ansible Ping)
 Run from the repository root (`wazuh/`) on `fleet` (point `SOC5_SSH_KEY` / `SOC5_SSH_CERT` at your external lab key & certificate; pass `1` as the second argument if `sudo` requires a password, `0` if passwordless in lab):
@@ -80,11 +81,34 @@ No separate `wazuh_manager_address` is required — `roles/wazuh_enrollment` ext
 ```bash
 # Enroll ONLY on an already-installed host
 ansible-playbook playbooks/install.yml --limit lab-ubuntu26-01 --tags precheck,enroll \
-  -e wazuh_enrollment_token_file=/root/enroll.tok
+  -e wazuh_enrollment_token_file=/home/wazuh5/wazuh/certs/enroll.tok
 
 # Or run full install + enrollment in one command
 ansible-playbook playbooks/install.yml --limit lab-ubuntu26-01 \
-  -e wazuh_enrollment_token_file=/root/enroll.tok
+  -e wazuh_enrollment_token_file=/home/wazuh5/wazuh/certs/enroll.tok
+```
+
+### 5. Run Strictly Read-Only 5-Layer Validation
+
+Validates package, 4-file identity, service/daemons & non-placeholder Manager endpoint, config/drift, and 4-stage telemetry (`startup` / `scan` / `synchronization` / `confirmed_delivery`) across `logs/ossec.log` and bounded daily rotated archives under `logs/wazuh/YYYY/Mon/ossec-DD*.log[.gz]`:
+
+```bash
+# Standard 5-layer validation across all targeted endpoints (Ubuntu 24.04, Ubuntu 26.04, Debian 13.x)
+ansible-playbook playbooks/validate.yml
+
+# Optional: export per-host JSON reports on Controller (logs/validation/ is gitignored)
+ansible-playbook playbooks/validate.yml -e wazuh_validation_write_report=true
+
+# Optional: validate an intentionally un-enrolled (install-only) endpoint
+ansible-playbook playbooks/validate.yml --limit <host> -e wazuh_validation_require_enrolled=false
+```
+
+### 6. Run Offline Unit & Ansible Integration Regression Tests (Controller-Local)
+
+```bash
+python3 -m unittest discover -s tests -v
+ansible-playbook -i tests/integration/inventory.yml tests/integration/test_os_detection.yml
+ansible-playbook -i tests/integration/inventory.yml tests/integration/test_wazuh_validation.yml
 ```
 
 ---

@@ -1,0 +1,58 @@
+---
+# Default variables for roles/wazuh_validation (100% read-only, reusable standalone or post-change)
+#
+# Rules:
+# - Never hardcodes Manager addresses, credentials, or environment-specific values.
+# - Distinguishes passed, failed, disabled, not_applicable, and unavailable checks.
+
+# Supported OS platforms (inherits soc5_supported_os from inventory/group_vars/all/defaults.yml)
+wazuh_validation_supported_os: "{{ soc5_supported_os | default({'Ubuntu': ['24.04', '26.04'], 'Debian': ['13']}) }}"
+
+# Expected Wazuh agent version prefix (inherits wazuh_target_version; empty skips version check)
+wazuh_validation_expected_version: "{{ wazuh_target_version | default('5.0.0') }}"
+
+# Set to false when validating an intentionally install-only (un-enrolled) endpoint
+wazuh_validation_require_enrolled: true
+
+# Optional: require APT hold/pin protection on wazuh-agent (keep false until configured)
+wazuh_validation_require_apt_protection: false
+
+# Optional: expected key=value pairs in /var/ossec/etc/local_internal_options.conf
+# Leave empty ({}) until local configuration baseline is approved and applied.
+wazuh_validation_expected_local_internal_options: {}
+
+# Optional: independent Manager address check against ossec.conf (empty = do not hardcode/enforce)
+wazuh_validation_expected_manager_address: "{{ wazuh_manager_address | default('') }}"
+
+# Bounded retry settings for reading wazuh-agentd.state (increase when reused right after restart/enroll)
+wazuh_validation_connect_retries: 3
+wazuh_validation_connect_delay: 2
+
+# Toggle Layer 5 telemetry checks (when false, Layer 5 checks report status='disabled')
+wazuh_validation_check_telemetry: true
+
+# Maximum age (seconds) for Layer 5 telemetry log/state evidence before treating it as stale
+wazuh_validation_telemetry_max_age_seconds: 86400
+
+# Bounded daily rotated archive lookup under <base_dir>/logs/wazuh/YYYY/Mon/ossec-DD*.log[.gz]
+wazuh_validation_telemetry_max_archive_days: 2
+wazuh_validation_telemetry_max_archive_files: 4
+wazuh_validation_telemetry_max_archive_bytes: 2097152
+
+# When true, Layer 5 requires explicit sync-protocol delivery confirmation (not just local scan/collection).
+# Note: startup alone is NEVER treated as proof of collection or delivery, and endpoint-only checks
+# NEVER claim Manager receipt for non-sync streams (Logcollector, Rootcheck) from local counters alone.
+wazuh_validation_require_telemetry_delivery: false
+
+# Failure gates:
+# - fail_on_errors: fails play if any check returns 'failed'
+# - fail_on_unavailable: fails play if any check returns 'unavailable' (keep false for warm-up tolerance)
+wazuh_validation_fail_on_errors: true
+wazuh_validation_fail_on_unavailable: false
+
+# Display full per-layer/per-check breakdown vs. concise summary
+wazuh_validation_verbose_output: true
+
+# Optional Controller-side JSON report export (endpoint stays 100% read-only; logs/ is gitignored)
+wazuh_validation_write_report: false
+wazuh_validation_report_dir: "{{ playbook_dir }}/../logs/validation"
