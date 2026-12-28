@@ -1,0 +1,322 @@
+---
+# Real Ansible Integration Tests for Step 3 Multi-Instance Native XML Support
+#
+# Executes ACTUAL `roles/wazuh_local_config` + `roles/soc5_config_engine` + isolated
+# mount-namespace `wazuh-modulesd -t` validation against realistic mock Wazuh 5.0.0 fixtures.
+#
+# Scenarios verified:
+# 1. Coexistence of multiple independently managed instances across `localfile/<name>`,
+#    `wodle/<name>`, and `socket/<name>` with deterministic OS/group/host precedence.
+# 2. Strict idempotency (`changed=0`, zero restart) on repeat run.
+# 3. Independent in-place update of one instance (`localfile/disk-check`) without modifying
+#    unrelated managed instances or unmanaged/stock `<localfile>`, `<syscheck>`, `<manager>`.
+# 4. Ownership-safe explicit removal (`soc5_config_remove`) removes ONLY SOC5-managed blocks,
+#    preserving unmanaged/stock `<localfile>` and remaining SOC5 instances.
+# 5. Banned 4.x wodle (`osquery`) fails closed and cleans up the transaction lease.
+
+- name: Integration | Step 3 Multi-Instance Native XML Support (localfile, wodle, socket)
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  become: false
+
+  vars:
+    _repo_root: "{{ (playbook_dir ~ '/../..') | realpath }}"
+    _stager: "{{ _repo_root }}/tests/integration/stage_local_config_fixture.py"
+
+  tasks:
+    - name: Setup | Create isolated temp root for Step 3 integration tests
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: soc5-step3-it-
+      register: _it_root
+
+    - name: Run | Execute all Step 3 multi-instance scenarios with guaranteed cleanup
+      block:
+        - name: Setup | Stage realistic Wazuh 5.0.0 fixture
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ _stager }}"
+              - --root
+              - "{{ _it_root.path }}/ep"
+          register: _ep_raw
+          changed_when: false
+
+        - name: Setup | Parse fixture descriptors
+          ansible.builtin.set_fact:
+            _ep: "{{ _ep_raw.stdout | from_json }}"
+
+        - name: Setup | Build temporary catalog with multi-instance localfile, wodle, and socket XML files
+          ansible.builtin.shell: |
+            set -eu
+            cp -r "{{ _repo_root }}/configurations" "{{ _it_root.path }}/cat"
+            mkdir -p \
+              "{{ _it_root.path }}/cat/common/localfile" \
+              "{{ _it_root.path }}/cat/ubuntu24/localfile" \
+              "{{ _it_root.path }}/cat/common/wodle" \
+              "{{ _it_root.path }}/cat/groups/ops/wodle" \
+              "{{ _it_root.path }}/cat/hosts/{{ inventory_hostname }}/socket"
+            cat > "{{ _it_root.path }}/cat/common/localfile/disk-check.xml" <<'EOF'
+            <localfile>
+              <log_format>command</log_format>
+              <command>df -P</command>
+              <frequency>360</frequency>
+            </localfile>
+            EOF
+            cat > "{{ _it_root.path }}/cat/ubuntu24/localfile/app-log.xml" <<'EOF'
+            <localfile>
+              <log_format>json</log_format>
+              <location>/var/log/app-u24.json</location>
+            </localfile>
+            EOF
+            cat > "{{ _it_root.path }}/cat/groups/ops/wodle/custom-cmd.xml" <<'EOF'
+            <wodle name="command">
+              <disabled>no</disabled>
+              <tag>soc5-ops-check</tag>
+              <command>/usr/bin/uptime</command>
+              <interval>5m</interval>
+            </wodle>
+            EOF
+            cat > "{{ _it_root.path }}/cat/hosts/{{ inventory_hostname }}/socket/custom-sock.xml" <<'EOF'
+            <socket>
+              <name>soc5_custom_sock</name>
+              <location>/var/run/soc5-custom.sock</location>
+              <mode>udp</mode>
+            </socket>
+            EOF
+          changed_when: false
+
+        # ------------------------------------------------------------------
+        # Scenario 1 & 2: Multi-instance apply + precedence + idempotency
+        # ------------------------------------------------------------------
+        - name: Scenario 1 | Apply 4 independent multi-instance XML blocks in one transaction
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ _ep.base_dir }}"
+            wazuh_agent_identity_files: "{{ _ep.identity_files }}"
+            wazuh_agent_state_file: "{{ _ep.state_file }}"
+            wazuh_local_config_catalog_dir: "{{ _it_root.path }}/cat"
+            wazuh_local_config_lock_file: "{{ _it_root.path }}/ep.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+            soc5_config_select:
+              - "localfile/disk-check"
+              - "localfile/app-log"
+              - "wodle/custom-cmd"
+              - "socket/custom-sock"
+            soc5_config_group_override: "ops"
+            ansible_facts:
+              distribution: "Ubuntu"
+              distribution_version: "24.04"
+              distribution_major_version: "24"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+
+        - name: Scenario 1 | Slurp ossec.conf and verify all 4 managed blocks + unmanaged stock sections
+          ansible.builtin.slurp:
+            src: "{{ _ep.base_dir }}/etc/ossec.conf"
+          register: _s1_xml
+
+        - name: Scenario 1 | Assert precedence, managed markers, and unmanaged preservation
+          ansible.builtin.assert:
+            that:
+              - wazuh_local_config_summary.config_changed | bool
+              - wazuh_local_config_summary.resolved_sources['localfile/disk-check'].tier == 'common'
+              - wazuh_local_config_summary.resolved_sources['localfile/app-log'].tier == 'os'
+              - wazuh_local_config_summary.resolved_sources['wodle/custom-cmd'].tier == 'group'
+              - wazuh_local_config_summary.resolved_sources['socket/custom-sock'].tier == 'host'
+              - "'<!-- BEGIN SOC5 MANAGED: localfile/disk-check -->' in (_s1_xml.content | b64decode)"
+              - "'<!-- BEGIN SOC5 MANAGED: localfile/app-log -->' in (_s1_xml.content | b64decode)"
+              - "'<!-- BEGIN SOC5 MANAGED: wodle/custom-cmd -->' in (_s1_xml.content | b64decode)"
+              - "'<!-- BEGIN SOC5 MANAGED: socket/custom-sock -->' in (_s1_xml.content | b64decode)"
+              - "'<log_format>syslog</log_format>' in (_s1_xml.content | b64decode)"
+              - "'<syscheck>' in (_s1_xml.content | b64decode)"
+              - "'<manager>' in (_s1_xml.content | b64decode)"
+
+        - name: Scenario 2 | Re-run to verify strict idempotency (changed=0, no restart)
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ _ep.base_dir }}"
+            wazuh_agent_identity_files: "{{ _ep.identity_files }}"
+            wazuh_agent_state_file: "{{ _ep.state_file }}"
+            wazuh_local_config_catalog_dir: "{{ _it_root.path }}/cat"
+            wazuh_local_config_lock_file: "{{ _it_root.path }}/ep.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+            soc5_config_select:
+              - "localfile/disk-check"
+              - "localfile/app-log"
+              - "wodle/custom-cmd"
+              - "socket/custom-sock"
+            soc5_config_group_override: "ops"
+            ansible_facts:
+              distribution: "Ubuntu"
+              distribution_version: "24.04"
+              distribution_major_version: "24"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+
+        - name: Scenario 2 | Assert repeat run changed=0 and service_restarted=false
+          ansible.builtin.assert:
+            that:
+              - not (wazuh_local_config_summary.config_changed | bool)
+              - not (wazuh_local_config_summary.service_restarted | bool)
+
+        # ------------------------------------------------------------------
+        # Scenario 3: Independent update of ONLY localfile/disk-check
+        # ------------------------------------------------------------------
+        - name: Scenario 3 | Update ONLY common/localfile/disk-check.xml
+          ansible.builtin.copy:
+            dest: "{{ _it_root.path }}/cat/common/localfile/disk-check.xml"
+            content: |
+              <localfile>
+                <log_format>command</log_format>
+                <command>df -Ph</command>
+                <frequency>600</frequency>
+              </localfile>
+            mode: "0644"
+
+        - name: Scenario 3 | Apply ONLY localfile/disk-check
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ _ep.base_dir }}"
+            wazuh_agent_identity_files: "{{ _ep.identity_files }}"
+            wazuh_agent_state_file: "{{ _ep.state_file }}"
+            wazuh_local_config_catalog_dir: "{{ _it_root.path }}/cat"
+            wazuh_local_config_lock_file: "{{ _it_root.path }}/ep.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+            soc5_config_select: ["localfile/disk-check"]
+            ansible_facts:
+              distribution: "Ubuntu"
+              distribution_version: "24.04"
+              distribution_major_version: "24"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+
+        - name: Scenario 3 | Verify only localfile/disk-check updated while all other blocks stayed intact
+          ansible.builtin.slurp:
+            src: "{{ _ep.base_dir }}/etc/ossec.conf"
+          register: _s3_xml
+
+        - name: Scenario 3 | Assert updated command and preserved sibling instances
+          ansible.builtin.assert:
+            that:
+              - "'<command>df -Ph</command>' in (_s3_xml.content | b64decode)"
+              - "'<location>/var/log/app-u24.json</location>' in (_s3_xml.content | b64decode)"
+              - "'<tag>soc5-ops-check</tag>' in (_s3_xml.content | b64decode)"
+              - "'<name>soc5_custom_sock</name>' in (_s3_xml.content | b64decode)"
+
+        # ------------------------------------------------------------------
+        # Scenario 4: Ownership-safe removal of selected instances
+        # ------------------------------------------------------------------
+        - name: Scenario 4 | Remove localfile/disk-check, wodle/custom-cmd, and socket/custom-sock
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ _ep.base_dir }}"
+            wazuh_agent_identity_files: "{{ _ep.identity_files }}"
+            wazuh_agent_state_file: "{{ _ep.state_file }}"
+            wazuh_local_config_catalog_dir: "{{ _it_root.path }}/cat"
+            wazuh_local_config_lock_file: "{{ _it_root.path }}/ep.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+            soc5_config_remove:
+              - "localfile/disk-check"
+              - "wodle/custom-cmd"
+              - "socket/custom-sock"
+            ansible_facts:
+              distribution: "Ubuntu"
+              distribution_version: "24.04"
+              distribution_major_version: "24"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+
+        - name: Scenario 4 | Slurp ossec.conf after ownership-safe removal
+          ansible.builtin.slurp:
+            src: "{{ _ep.base_dir }}/etc/ossec.conf"
+          register: _s4_xml
+
+        - name: Scenario 4 | Assert removed blocks gone while localfile/app-log and unmanaged stock <localfile> intact
+          ansible.builtin.assert:
+            that:
+              - "'localfile/disk-check' not in (_s4_xml.content | b64decode)"
+              - "'wodle/custom-cmd' not in (_s4_xml.content | b64decode)"
+              - "'socket/custom-sock' not in (_s4_xml.content | b64decode)"
+              - "'<!-- BEGIN SOC5 MANAGED: localfile/app-log -->' in (_s4_xml.content | b64decode)"
+              - "'<log_format>syslog</log_format>' in (_s4_xml.content | b64decode)"
+              - "'<syscheck>' in (_s4_xml.content | b64decode)"
+
+        # ------------------------------------------------------------------
+        # Scenario 5: Banned 4.x wodle fails closed & cleans up transaction lease
+        # ------------------------------------------------------------------
+        - name: Scenario 5 | Stage banned Wazuh 4.x osquery wodle
+          ansible.builtin.copy:
+            dest: "{{ _it_root.path }}/cat/common/wodle/banned-osquery.xml"
+            content: '<wodle name="osquery"><disabled>no</disabled></wodle>'
+            mode: "0644"
+
+        - name: Scenario 5 | Confirm banned wodle fails closed and releases lease
+          block:
+            - name: Scenario 5 | Attempt applying banned wodle/banned-osquery
+              ansible.builtin.include_role:
+                name: wazuh_local_config
+              vars:
+                wazuh_agent_base_dir: "{{ _ep.base_dir }}"
+                wazuh_agent_identity_files: "{{ _ep.identity_files }}"
+                wazuh_agent_state_file: "{{ _ep.state_file }}"
+                wazuh_local_config_catalog_dir: "{{ _it_root.path }}/cat"
+                wazuh_local_config_lock_file: "{{ _it_root.path }}/ep.lock"
+                wazuh_local_config_become: false
+                wazuh_local_config_skip_dpkg_check: true
+                wazuh_local_config_run_core_validation: false
+                wazuh_local_config_service_restart_command: "true"
+                soc5_config_select: ["wodle/banned-osquery"]
+                ansible_facts:
+                  distribution: "Ubuntu"
+                  distribution_version: "24.04"
+                  distribution_major_version: "24"
+                  architecture: "x86_64"
+                  python:
+                    executable: "{{ ansible_playbook_python }}"
+            - name: Scenario 5 | Fail if banned wodle was not rejected
+              ansible.builtin.fail:
+                msg: "Expected banned 4.x wodle osquery to fail closed!"
+          rescue:
+            - name: Scenario 5 | Confirm banned wodle rejection message
+              ansible.builtin.assert:
+                that:
+                  - "'Banned Wazuh 4.x wodle' in (ansible_failed_result.msg | default(''))"
+
+        - name: Scenario 5 | Verify zero stale transaction lease remains
+          ansible.builtin.stat:
+            path: "{{ _it_root.path }}/ep.lock.lease"
+          register: _s5_lease
+
+        - name: Scenario 5 | Assert lease cleaned up
+          ansible.builtin.assert:
+            that:
+              - not _s5_lease.stat.exists
+
+      always:
+        - name: Cleanup | Remove Step 3 integration test sandbox
+          ansible.builtin.file:
+            path: "{{ _it_root.path }}"
+            state: absent
+          when: _it_root is defined and _it_root.path is defined

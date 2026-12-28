@@ -22,7 +22,7 @@ Focused, single-tree Ansible automation for installing, enrolling, locally confi
 | `playbooks/install.yml` (`wazuh_install`, `wazuh_enrollment`) | **Verified** | Offline DEB transfer + official `v5.0.0` `_gpgbuilder` signature verifier + token-driven `--token-file` enrollment (token = single source of truth); verified on Ubuntu 24.04, Ubuntu 26.04, and Debian 13.x |
 | `playbooks/validate.yml` (`wazuh_validation`) | **Verified** | Strictly read-only 5-layer validation (package, identity, service/daemons, config/drift, 4-stage telemetry with bounded daily rotated `.log.gz` recovery) distinguishing `passed`, `failed`, `disabled`, `not_applicable`, and `unavailable` |
 | `configurations/`, `roles/soc5_config_engine/` & `playbooks/configure.yml` (`wazuh_local_config`) | **Verified** | Scoped endpoint-local Wazuh configuration catalog (`soc5.config/v1` + `wazuh-5.0-guardrails.yml`) with independent unit selection (`soc5_config_select`), isolated mount-namespace `wazuh-modulesd -t` + 4 `-c` daemon staged validation, full-lifecycle transaction leases, Core Validation (Layers 1–4), and verified rollback. Accepted on Ubuntu 24.04, Ubuntu 26.04, and Debian 13.8 (commit `0368075`). APT protection remains `unmanaged` by default; rollback recovery is verified in **simulated** tests only; **WPK+APT compatibility testing remains outstanding** (`docs/DECLARATIVE-CONFIG-ENGINE.md`) |
-| `tests/` (`test_*.py`, `tests/integration/`) | **Verified** | 46 Python unit tests (`test_native_config_step2.py`, `test_native_config_pilot.py`, `test_os_detection.py`, `test_wazuh_validation.py`, `test_config_engine.py`, `test_wazuh_local_config.py`) + 5 real Ansible integration suites covering Slices 1–4, Step 1 Native Pilot & Step 2 Native XML Migration |
+| `tests/` (`test_*.py`, `tests/integration/`) | **Verified** | 48 Python unit tests (`test_native_config_step3.py`, `test_native_config_step2.py`, `test_native_config_pilot.py`, `test_os_detection.py`, `test_wazuh_validation.py`, `test_config_engine.py`, `test_wazuh_local_config.py`) + 6 real Ansible integration suites covering Slices 1–4 & Native XML/CONF Steps 1–3 |
 | `playbooks/tools.yml` & `playbooks/scripts.yml` | Planned | Small, independent native Ansible roles (`apt`, `copy`, `template`, `systemd`) implemented only when required: Auditd, Docker Listener prereqs, YARA, ClamAV, **Rustinel** (preserving official Wazuh Sigma & CTI/IOC detection), and custom scripts/systemd timers. Never auto-removes shared packages or stops externally managed services |
 | `playbooks/site.yml` | Planned | Thin orchestration playbook composing the core lifecycle playbooks |
 
@@ -91,27 +91,26 @@ ansible-playbook playbooks/install.yml --limit lab-ubuntu26-01 \
   -e wazuh_enrollment_token_file=/home/wazuh5/wazuh/certs/enroll.tok
 ```
 
-### 5. Apply Local Configuration (Native XML/CONF Steps 1 & 2 + Retained Legacy YAML Units)
+### 5. Apply Local Configuration (Native XML/CONF Steps 1–3)
 
-See `docs/DECLARATIVE-CONFIG-ENGINE.md` for all six native local components (`logging`, `internal-options`, `active-response`, `labels`, `agent-local-flags`, `agent-upgrade`), 5-tier precedence (`hosts/` → `groups/` → `<os>/` → `common/` → legacy YAML), additive inventory selection (`soc5_configurations_{base,os,class,env,host,exclude}`), isolated mount-namespace `wazuh-modulesd` staged validation, transaction locking, and verified rollback:
+See `docs/DECLARATIVE-CONFIG-ENGINE.md` for all six singleton native components (`active-response`, `agent-upgrade`, `internal-options`, `logging`, `labels`, `agent-local-flags`), multi-instance managed XML blocks (`localfile/<name>`, `wodle/<name>`, `socket/<name>`), deterministic file precedence (`hosts/` → `groups/` → `<os>/` → `common/`), additive inventory selection, isolated mount-namespace `wazuh-modulesd` staged validation, transaction locking, and verified rollback:
 
 ```bash
-# Dry-run with unified diff & fail-closed isolated staged validation (zero writes, zero restart)
+# Dry-run default native baseline with unified diff & fail-closed isolated staged validation (zero writes, zero restart)
 ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 --check --diff
 
-# Apply full native baseline (equivalent to Slice 4 baseline; zero-diff idempotent on already-configured hosts)
-ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 --check --diff \
-  -e '{"soc5_config_select": ["active-response", "agent-upgrade", "internal-options"]}'
-ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 \
-  -e '{"soc5_config_select": ["active-response", "agent-upgrade", "internal-options"]}'
+# Apply default native baseline (active-response, agent-upgrade, internal-options)
+ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01
 
 # Apply native logging.xml ONLY (resolves ubuntu24/logging.xml on Ubuntu 24, common/logging.xml elsewhere)
 ansible-playbook playbooks/configure.yml --limit lab-ubuntu24-01 \
   -e '{"soc5_config_select": ["logging"]}'
 
-# Explicitly remove ownership-safe opt-in logging (labels & agent-local-flags removal is deferred)
+# Apply / update / ownership-safely remove multi-instance localfile, wodle, or socket blocks
 ansible-playbook playbooks/configure.yml --limit lab-ubuntu24-01 \
-  -e '{"soc5_config_remove": ["logging"]}'
+  -e '{"soc5_config_select": ["localfile/disk-check", "wodle/custom-cmd", "socket/custom-sock"]}'
+ansible-playbook playbooks/configure.yml --limit lab-ubuntu24-01 \
+  -e '{"soc5_config_remove": ["localfile/disk-check"]}'
 
 # Apply a SINGLE native component (never modifies omitted components)
 ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 \
@@ -149,6 +148,7 @@ ansible-playbook -i tests/integration/inventory.yml tests/integration/test_wazuh
 ansible-playbook -i tests/integration/inventory.yml tests/integration/test_wazuh_local_config.yml
 ansible-playbook -i tests/integration/inventory.yml tests/integration/test_native_config_pilot.yml
 ansible-playbook -i tests/integration/inventory.yml tests/integration/test_native_config_step2.yml
+ansible-playbook -i tests/integration/inventory.yml tests/integration/test_native_config_step3.yml
 ```
 
 ---

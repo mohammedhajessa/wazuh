@@ -916,6 +916,91 @@ def apply_xml_operation(xml_text: str, op: dict, unit_id: str) -> str:
             edits.append((s, e, ""))
         return apply_span_edits(text, edits)
 
+    if kind == "xml_managed_block":
+        block_id = str(op.get("block_id") or "").strip()
+        section = str(op.get("section") or "").strip()
+        state = str(op.get("state") or "present").strip().lower()
+        root_tag = str(op.get("root") or "ossec_config").strip()
+        if not block_id or "-->" in block_id or "<!--" in block_id:
+            raise ValueError(f"Unit '{unit_id}': xml_managed_block requires a valid 'block_id'.")
+        if not section or not XML_TAG_RE.match(section):
+            raise ValueError(f"Unit '{unit_id}': xml_managed_block requires a valid 'section' tag.")
+        if state not in ("present", "absent"):
+            raise ValueError(f"Unit '{unit_id}': xml_managed_block 'state' must be 'present' or 'absent'.")
+
+        begin_marker = f"<!-- BEGIN SOC5 MANAGED: {block_id} -->"
+        end_marker = f"<!-- END SOC5 MANAGED: {block_id} -->"
+
+        begin_matches = list(re.finditer(rf"^[ \t]*{re.escape(begin_marker)}[ \t]*\r?$", xml_text, flags=re.M))
+        end_matches = list(re.finditer(rf"^[ \t]*{re.escape(end_marker)}[ \t]*\r?$", xml_text, flags=re.M))
+        if len(begin_matches) != len(end_matches) or len(begin_matches) > 1:
+            raise ValueError(
+                f"Unit '{unit_id}': corrupted or duplicate SOC5 managed XML markers for '{block_id}'."
+            )
+        if begin_matches and begin_matches[0].start() >= end_matches[0].start():
+            raise ValueError(
+                f"Unit '{unit_id}': inverted SOC5 managed XML markers for '{block_id}'."
+            )
+
+        if state == "absent":
+            if not begin_matches:
+                return xml_text
+            bs = begin_matches[0].start()
+            ee = end_matches[0].end()
+            if ee < len(xml_text) and xml_text[ee] == "\n":
+                ee += 1
+            # Clean a single extra leading blank line if removal leaves double blank lines
+            if bs >= 2 and xml_text[bs - 2 : bs] == "\n\n":
+                bs -= 1
+            return xml_text[:bs] + xml_text[ee:]
+
+        raw_snippet = str(op.get("xml_snippet") or "").strip()
+        if not raw_snippet:
+            raise ValueError(f"Unit '{unit_id}': xml_managed_block state='present' requires non-empty 'xml_snippet'.")
+        if "SOC5 MANAGED:" in raw_snippet:
+            raise ValueError(f"Unit '{unit_id}': xml_snippet must not contain nested 'SOC5 MANAGED:' markers.")
+        try:
+            parsed_nodes = parse_xml_roots(raw_snippet)
+        except Exception as exc:
+            raise ValueError(f"Unit '{unit_id}': invalid XML in xml_snippet: {exc}") from exc
+        if len(parsed_nodes) != 1 or parsed_nodes[0].tag != section:
+            raise ValueError(
+                f"Unit '{unit_id}': xml_snippet must contain exactly one '<{section}>' root element."
+            )
+
+        roots = [n for n in scan_xml_spans(xml_text) if n.tag == root_tag]
+        if not roots:
+            raise ValueError(f"Unit '{unit_id}': no <{root_tag}> block found for xml_managed_block '{block_id}'.")
+
+        indent = "  "
+        if begin_matches:
+            indent = line_indent_at(xml_text, begin_matches[0].start())
+            if not indent:
+                indent = "  "
+        snippet_lines = [ln.rstrip() for ln in raw_snippet.splitlines()]
+        indented_snippet = "\n".join(f"{indent}{ln}" if ln else "" for ln in snippet_lines)
+        rendered_block = f"{indent}{begin_marker}\n{indented_snippet}\n{indent}{end_marker}\n"
+
+        if begin_matches:
+            bs = begin_matches[0].start()
+            ee = end_matches[0].end()
+            if ee < len(xml_text) and xml_text[ee] == "\n":
+                ee += 1
+            if xml_text[bs:ee] == rendered_block:
+                return xml_text
+            return xml_text[:bs] + rendered_block + xml_text[ee:]
+
+        # Insert inside last <ossec_config> block right before </ossec_config>
+        target_root = roots[-1]
+        ins_at = target_root.inner_end
+        ls = xml_text.rfind("\n", 0, ins_at) + 1
+        if xml_text[ls:ins_at].strip() == "":
+            ins_at = ls
+            prefix = "\n" if ins_at > 0 and not xml_text[:ins_at].endswith("\n\n") else ""
+        else:
+            prefix = "\n\n"
+        return xml_text[:ins_at] + prefix + rendered_block + xml_text[ins_at:]
+
     raise ValueError(f"Unit '{unit_id}': unsupported XML operation '{kind}'.")
 
 
@@ -1160,6 +1245,10 @@ def operation_footprints(unit: dict, canonical_target: str) -> list[tuple[str, s
             key = str(op.get("key") or "").strip()
             fps.append(("kv", f"{canonical_target}::kv::{key}"))
         elif fmt == "xml":
+            if kind == "xml_managed_block":
+                block_id = str(op.get("block_id") or "").strip()
+                fps.append(("xml_block", f"{canonical_target}::xml_block::{block_id}"))
+                continue
             sel = op.get("selector") or {}
             root = str(sel.get("root") or "").strip()
             path = str(sel.get("path") or "").strip().strip("/")
@@ -1186,6 +1275,7 @@ def xml_paths_overlap(a: str, b: str) -> bool:
 def detect_overlapping_operations(ordered_units: list[dict], canonical_targets: dict[str, str]) -> None:
     """Fail fast if two distinct selected configuration units operate on overlapping paths or keys."""
     seen_kv: dict[str, str] = {}
+    seen_xml_blocks: dict[str, str] = {}
     seen_xml: list[tuple[str, str, str]] = []  # (target, xml_path, unit_id)
 
     for unit in ordered_units:
@@ -1201,6 +1291,15 @@ def detect_overlapping_operations(ordered_units: list[dict], canonical_targets: 
                         f"units '{owner}' and '{uid}' both target this key."
                     )
                 seen_kv[fp] = uid
+            elif fmt == "xml_block":
+                owner = seen_xml_blocks.get(fp)
+                if owner and owner != uid:
+                    bid = fp.split("::xml_block::", 1)[1]
+                    raise ValueError(
+                        f"Overlapping XML managed block detected on '{c_target}' block '{bid}': "
+                        f"units '{owner}' and '{uid}' both target this block."
+                    )
+                seen_xml_blocks[fp] = uid
             elif fmt == "xml":
                 xml_path = fp.split("::xml::", 1)[1]
                 for prev_target, prev_path, prev_uid in seen_xml:
@@ -1228,17 +1327,44 @@ def match_policy_rule(canonical_path: str, rules: list[dict]) -> dict | None:
     return None
 
 
+def strip_soc5_managed_xml_blocks(xml_text: str) -> str:
+    """Remove SOC5-managed XML comment blocks so unmanaged sibling sections can be fingerprinted."""
+    return re.sub(
+        r"<!--\s*BEGIN SOC5 MANAGED:\s*[^\n]+?-->.*?<!--\s*END SOC5 MANAGED:\s*[^\n]+?-->",
+        "",
+        xml_text,
+        flags=re.S,
+    )
+
+
 def validate_xml_operation_against_policy(unit: dict, xml_policy: dict | None) -> None:
     if not xml_policy:
         return
     uid = unit["id"]
     allowed_paths = [str(p).strip().strip("/") for p in (xml_policy.get("allowed_paths") or []) if str(p).strip()]
     forbidden_sections = {str(s).strip() for s in (xml_policy.get("forbidden_sections") or []) if str(s).strip()}
+    managed_only_sections = {
+        str(s).strip() for s in (xml_policy.get("managed_block_only_sections") or []) if str(s).strip()
+    }
     protected_children = {
         str(s).strip() for s in (xml_policy.get("protected_agent_children") or []) if str(s).strip()
     }
 
     for op in unit.get("operations") or []:
+        kind = str(op.get("op") or "").strip().lower()
+        if kind == "xml_managed_block":
+            section = str(op.get("section") or "").strip()
+            if section in forbidden_sections:
+                raise ValueError(
+                    f"Ownership policy violation in unit '{uid}': section '<{section}>' is forbidden/Manager-owned."
+                )
+            if managed_only_sections and section not in managed_only_sections:
+                raise ValueError(
+                    f"Ownership policy violation in unit '{uid}': xml_managed_block section '<{section}>' "
+                    f"is not in policy managed_block_only_sections."
+                )
+            continue
+
         sel = op.get("selector") or {}
         root = str(sel.get("root") or "").strip()
         rel_path = str(sel.get("path") or "").strip().strip("/")
@@ -1256,9 +1382,10 @@ def validate_xml_operation_against_policy(unit: dict, xml_policy: dict | None) -
 
         for full_p in target_paths:
             segs = [s for s in full_p.split("/") if s]
-            if len(segs) >= 2 and segs[1] in forbidden_sections:
+            if len(segs) >= 2 and (segs[1] in forbidden_sections or segs[1] in managed_only_sections):
                 raise ValueError(
-                    f"Ownership policy violation in unit '{uid}': section '<{segs[1]}>' is forbidden/Manager-owned."
+                    f"Ownership policy violation in unit '{uid}': section '<{segs[1]}>' is forbidden/Manager-owned "
+                    f"(or managed-block-only)."
                 )
             if len(segs) >= 3 and segs[1] == "agent" and segs[2] in protected_children:
                 raise ValueError(
@@ -1279,10 +1406,14 @@ def extract_protected_xml_fingerprint(xml_text: str, xml_policy: dict | None) ->
     if not xml_policy:
         return []
     forbidden = {str(s).strip() for s in (xml_policy.get("forbidden_sections") or []) if str(s).strip()}
+    managed_only = {
+        str(s).strip() for s in (xml_policy.get("managed_block_only_sections") or []) if str(s).strip()
+    }
     protected_agent = {
         str(s).strip() for s in (xml_policy.get("protected_agent_children") or []) if str(s).strip()
     }
     sig: list[str] = []
+    # Fingerprint forbidden sections & protected <agent> children across the ENTIRE document
     for blk in parse_xml_roots(xml_text):
         for child in blk:
             if child.tag in forbidden:
@@ -1291,6 +1422,13 @@ def extract_protected_xml_fingerprint(xml_text: str, xml_policy: dict | None) ->
             for prot in sorted(protected_agent):
                 for el in agent.findall(prot):
                     sig.append(f"agent:{prot}:{ET.tostring(el, encoding='unicode').strip()}")
+    # Fingerprint unmanaged <localfile>, <wodle>, <socket> elements OUTSIDE SOC5 managed blocks
+    if managed_only:
+        unmanaged_text = strip_soc5_managed_xml_blocks(xml_text)
+        for blk in parse_xml_roots(unmanaged_text):
+            for child in blk:
+                if child.tag in managed_only:
+                    sig.append(f"unmanaged:{child.tag}:{ET.tostring(child, encoding='unicode').strip()}")
     return sig
 
 
@@ -1614,8 +1752,8 @@ def execute_transaction(plan: dict, check_mode: bool) -> dict:
 
         # 8. Create 0700 timestamped backup with SHA-256 & full metadata manifest
         ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        backup_dir = os.path.join(backup_root, f"{ts}-{os.getpid()}")
-        os.makedirs(backup_dir, mode=0o700, exist_ok=True)
+        os.makedirs(backup_root, mode=0o700, exist_ok=True)
+        backup_dir = tempfile.mkdtemp(prefix=f"{ts}-{os.getpid()}-", dir=backup_root)
         os.chmod(backup_dir, 0o700)
 
         manifest = {

@@ -16,13 +16,14 @@ xml_policies:
       - "ossec_config/agent/auto_restart"
       - "ossec_config/agent/stats_report"
       - "ossec_config/agent/config_report"
+    managed_block_only_sections:
+      - localfile
+      - wodle
+      - socket
     forbidden_sections:
       - syscheck
-      - wodle
       - sca
       - rootcheck
-      - localfile
-      - socket
       - anti_tampering
       - agent-info
       - client
