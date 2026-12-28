@@ -78,12 +78,15 @@ Each file under `configurations/*.yml` defines:
 
 ## 5. Verification Status & Retained Outstanding Requirements
 
+- **Final tested Slice 4 commit:** `0368075` (building on live-verified `8a548cf`) on `feat/wazuh-local-config`, merged into `main`.
+- **APT protection default:** `wazuh_local_config_apt_protection_state: "unmanaged"` and `wazuh_local_config_apt_only: false` remain unchanged by default in `roles/wazuh_local_config/defaults/main.yml`.
+
 | Area | Verification Scope | Status |
 | :--- | :--- | :--- |
 | **Isolated staged validation** (4 `-c` daemons + private mount namespace `wazuh-modulesd -t`) | **Live lab** (Ubuntu 24.04, Ubuntu 26.04, Debian 13.8) + unit/integration | **Live verified** |
-| **Baseline deployment & 2nd-run idempotency** | **Live lab** (Ubuntu 24.04, Ubuntu 26.04, Debian 13.8) + unit/integration | **Live verified** |
+| **Baseline deployment, 3-host idempotency, & Core Validation (Layers 1–4)** | **Live lab** (Ubuntu 24.04, Ubuntu 26.04, Debian 13.8 — accepted on `0368075`) + unit/integration | **Live verified & accepted** |
+| **APT-only dry-run (`wazuh_local_config_apt_only=true`)** | **Live lab** (3-host dry-run accepted on `0368075`, zero unrelated config changes, zero service restart) + real Ansible integration | **Live dry-run accepted** *(APT protection remains `unmanaged` by default)* |
 | **YAML-only extensibility, overlap/conflict rejection, unmanaged preservation** | Dev-VM unit (`test_config_engine.py`) + real Ansible integration (`test_wazuh_local_config.yml`) | **Automated verified** |
-| **Full-lifecycle transaction lease** (apply → restart → Core Validation → rollback) | Dev-VM unit + real Ansible integration (intruder blocked during restart; lease cleaned in `always:`) | **Automated verified** |
-| **APT-only execution (`wazuh_local_config_apt_only=true`)** | Dev-VM real Ansible integration (zero unrelated changes, zero restart) | **Automated verified** *(ready for optional live lab check)* |
+| **Full-lifecycle transaction lease & `always:` cleanup** (apply → restart → Core Validation → rollback) | Dev-VM unit + real Ansible integration (`test_wazuh_local_config.yml`: concurrent intruder blocked during restart; `.lease` removed in `always:`); exercised in accepted 3-host `0368075` run | **Automated verified & exercised in accepted live run** |
 | **Rollback recovery (`rollback_verified_recovered` & `rollback_failed_manual_intervention_required`)** | **Simulated only** (dev-VM unit + real Ansible integration against mock fixtures) | **Simulated verified; live lab fault-injection recovery testing not yet executed** |
 | **WPK upgrade compatibility with APT upgrade protection** | Live WPK upgrade test with `/etc/apt/preferences.d/99-soc5-wazuh-agent` active | **Outstanding requirement** (`wazuh_local_config_apt_protection_state` remains `unmanaged` by default until proven in lab) |
