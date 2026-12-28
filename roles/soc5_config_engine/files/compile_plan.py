@@ -103,6 +103,26 @@ BANNED_AGENT_UPGRADE_CHILDREN = frozenset({
     "notification_wait_max",
     "notification_wait_factor",
 })
+MULTI_INSTANCE_SECTIONS = frozenset({
+    "localfile",
+    "wodle",
+    "socket",
+})
+BANNED_WODLE_NAMES = frozenset({
+    "cis-cat",
+    "open-scap",
+    "osquery",
+})
+FORBIDDEN_WODLE_NAMES = frozenset({
+    "syscollector",
+})
+ALLOWED_SOCKET_CHILDREN = frozenset({
+    "name",
+    "location",
+    "mode",
+    "prefix",
+})
+ALLOWED_SOCKET_MODES = frozenset({"udp", "tcp"})
 KV_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
@@ -196,6 +216,29 @@ def _validate_safe_segment(val: str, label: str) -> str:
     return s
 
 
+def parse_multi_instance_id(comp_id: str) -> tuple[str, str] | None:
+    """Parse '<section>/<instance>' for supported multi-instance sections (localfile, wodle, socket)."""
+    raw = str(comp_id or "").strip()
+    if "/" not in raw:
+        return None
+    parts = raw.split("/")
+    if len(parts) != 2:
+        raise ValueError(
+            f"Invalid multi-instance component id '{comp_id}': expected '<section>/<instance>' "
+            f"where section is one of {sorted(MULTI_INSTANCE_SECTIONS)}."
+        )
+    section, instance = parts[0].strip(), parts[1].strip()
+    if section not in MULTI_INSTANCE_SECTIONS:
+        raise ValueError(
+            f"Unsupported multi-instance section '{section}' in '{comp_id}' "
+            f"(supported: {sorted(MULTI_INSTANCE_SECTIONS)})."
+        )
+    safe_inst = _validate_safe_segment(instance, "instance name")
+    if not safe_inst:
+        raise ValueError(f"Empty instance name in multi-instance component id '{comp_id}'.")
+    return section, safe_inst
+
+
 def resolve_native_source(
     catalog_dir: str,
     comp_id: str,
@@ -204,13 +247,15 @@ def resolve_native_source(
 ) -> tuple[str, str, str] | None:
     """Resolve authoritative native (.xml/.conf) source via 4 native tiers before legacy YAML fallback.
 
-    Deterministic precedence:
+    Deterministic precedence (singleton `<comp_id>` OR multi-instance `<section>/<instance>`):
       1. hosts/<inventory_hostname>/<comp_id>.{xml,conf}
       2. groups/<group_override>/<comp_id>.{xml,conf}   (explicit single group override only)
       3. <os_family>/<comp_id>.{xml,conf}               (ubuntu24 | ubuntu26 | debian13)
       4. common/<comp_id>.{xml,conf}
     """
-    safe_comp = _validate_safe_segment(comp_id, "component id")
+    multi = parse_multi_instance_id(comp_id)
+    if multi is None:
+        safe_comp = _validate_safe_segment(comp_id, "component id")
     hostname = _validate_safe_segment(str(host_ctx.get("inventory_hostname") or ""), "inventory_hostname")
     grp = _validate_safe_segment(group_override, "group_override")
     os_family = resolve_os_family(host_ctx)
@@ -226,6 +271,12 @@ def resolve_native_source(
 
     for tier_name, tier_dir in tiers:
         if not os.path.isdir(tier_dir):
+            continue
+        if multi is not None:
+            section, inst = multi
+            xml_path = os.path.join(tier_dir, section, f"{inst}.xml")
+            if os.path.isfile(xml_path):
+                return tier_name, xml_path, "native_xml"
             continue
         xml_path = os.path.join(tier_dir, f"{safe_comp}.xml")
         conf_path = os.path.join(tier_dir, f"{safe_comp}.conf")
@@ -834,16 +885,223 @@ def compile_native_agent_upgrade_xml(xml_path: str, host_ctx: dict) -> dict:
     }
 
 
+def _read_and_check_managed_snippet(xml_path: str, expected_tag: str, label: str, allow_root_attrs: bool = False) -> tuple[ET.Element, str]:
+    with open(xml_path, "r", encoding="utf-8") as fh:
+        raw_xml = fh.read().strip()
+    if "SOC5 MANAGED:" in raw_xml:
+        raise ValueError(
+            f"Native {label} configuration '{xml_path}' must not contain 'SOC5 MANAGED:' comment markers."
+        )
+    try:
+        root = ET.fromstring(raw_xml)
+    except ET.ParseError as exc:
+        raise ValueError(f"Malformed XML in native {label} configuration '{xml_path}': {exc}") from exc
+    if root.tag != expected_tag:
+        raise ValueError(
+            f"Native {label} configuration '{xml_path}' must have root element '<{expected_tag}>', got '<{root.tag}>'."
+        )
+    if not allow_root_attrs and root.attrib:
+        raise ValueError(
+            f"Native {label} configuration '{xml_path}' does not allow attributes on '<{expected_tag}>': {root.attrib}."
+        )
+    return root, raw_xml
+
+
+def compile_native_localfile_xml(comp_id: str, xml_path: str, host_ctx: dict) -> dict:
+    """Thin adapter: compile a multi-instance native `localfile/<name>.xml` into an xml_managed_block."""
+    root, raw_xml = _read_and_check_managed_snippet(xml_path, "localfile", "localfile", allow_root_attrs=False)
+    children = list(root)
+    if not children:
+        raise ValueError(f"Native localfile configuration '{xml_path}' must not be empty.")
+    log_fmt_el = root.find("log_format")
+    if log_fmt_el is None or not (log_fmt_el.text or "").strip():
+        raise ValueError(f"Native localfile configuration '{xml_path}' requires a non-empty '<log_format>' element.")
+    loc_el = root.find("location")
+    cmd_el = root.find("command")
+    has_loc = loc_el is not None and bool((loc_el.text or "").strip())
+    has_cmd = cmd_el is not None and bool((cmd_el.text or "").strip())
+    if not has_loc and not has_cmd:
+        raise ValueError(
+            f"Native localfile configuration '{xml_path}' requires a non-empty '<location>' or '<command>' element."
+        )
+
+    base_dir = str(host_ctx.get("wazuh_agent_base_dir") or "/var/ossec").rstrip("/")
+    return {
+        "api_version": "soc5.config/v1",
+        "id": comp_id,
+        "description": f"Native XML localfile instance '{comp_id}' compiled from {os.path.basename(xml_path)}",
+        "domain": "wazuh_local_config",
+        "enabled_by_default": False,
+        "restart_required": True,
+        "validation_profile": "wazuh_agent_xml",
+        "dependencies": [],
+        "conflicts": [],
+        "target": {
+            "path": f"{base_dir}/etc/ossec.conf",
+            "format": "xml",
+            "create_if_missing": False,
+        },
+        "operations": [
+            {
+                "op": "xml_managed_block",
+                "root": "ossec_config",
+                "section": "localfile",
+                "block_id": comp_id,
+                "state": "present",
+                "xml_snippet": raw_xml,
+            }
+        ],
+    }
+
+
+def compile_native_wodle_xml(comp_id: str, xml_path: str, host_ctx: dict) -> dict:
+    """Thin adapter: compile a multi-instance native `wodle/<name>.xml` into an xml_managed_block."""
+    root, raw_xml = _read_and_check_managed_snippet(xml_path, "wodle", "wodle", allow_root_attrs=True)
+    unknown_attrs = sorted(set(root.attrib.keys()) - {"name"})
+    if unknown_attrs:
+        raise ValueError(
+            f"Unsupported attribute(s) {unknown_attrs} on '<wodle>' in '{xml_path}' (only 'name' is permitted)."
+        )
+    wname = str(root.attrib.get("name") or "").strip()
+    if not wname:
+        raise ValueError(f"Native wodle configuration '{xml_path}' requires a non-empty 'name' attribute on '<wodle>'.")
+    low_name = wname.lower()
+    if low_name in BANNED_WODLE_NAMES:
+        raise ValueError(
+            f"Banned Wazuh 4.x wodle name='{wname}' is forbidden in Wazuh 5.0 native '{xml_path}'."
+        )
+    if low_name in FORBIDDEN_WODLE_NAMES:
+        raise ValueError(
+            f"Ownership policy violation in native '{xml_path}': wodle name='{wname}' is stock/Manager-owned "
+            f"and must not be duplicated via local wodle instances."
+        )
+    if not list(root):
+        raise ValueError(f"Native wodle configuration '{xml_path}' must contain configuration child elements.")
+
+    base_dir = str(host_ctx.get("wazuh_agent_base_dir") or "/var/ossec").rstrip("/")
+    return {
+        "api_version": "soc5.config/v1",
+        "id": comp_id,
+        "description": f"Native XML wodle instance '{comp_id}' compiled from {os.path.basename(xml_path)}",
+        "domain": "wazuh_local_config",
+        "enabled_by_default": False,
+        "restart_required": True,
+        "validation_profile": "wazuh_agent_xml",
+        "dependencies": [],
+        "conflicts": [],
+        "target": {
+            "path": f"{base_dir}/etc/ossec.conf",
+            "format": "xml",
+            "create_if_missing": False,
+        },
+        "operations": [
+            {
+                "op": "xml_managed_block",
+                "root": "ossec_config",
+                "section": "wodle",
+                "block_id": comp_id,
+                "state": "present",
+                "xml_snippet": raw_xml,
+            }
+        ],
+    }
+
+
+def compile_native_socket_xml(comp_id: str, xml_path: str, host_ctx: dict) -> dict:
+    """Thin adapter: compile a multi-instance native `socket/<name>.xml` into an xml_managed_block."""
+    root, raw_xml = _read_and_check_managed_snippet(xml_path, "socket", "socket", allow_root_attrs=False)
+    children = list(root)
+    if not children:
+        raise ValueError(f"Native socket configuration '{xml_path}' must contain '<name>' and '<location>'.")
+    seen: set[str] = set()
+    for child in children:
+        tag = child.tag
+        if tag not in ALLOWED_SOCKET_CHILDREN:
+            raise ValueError(
+                f"Unsupported element '<{tag}>' inside native socket configuration '{xml_path}' "
+                f"(allowed: {sorted(ALLOWED_SOCKET_CHILDREN)})."
+            )
+        if tag in seen:
+            raise ValueError(f"Duplicate '<{tag}>' element in native socket configuration '{xml_path}'.")
+        seen.add(tag)
+        val = _require_scalar_text(child, xml_path)
+        if tag == "mode" and val.lower() not in ALLOWED_SOCKET_MODES:
+            raise ValueError(
+                f"Invalid '<mode>' value '{val}' in native socket configuration '{xml_path}' "
+                f"(allowed: {sorted(ALLOWED_SOCKET_MODES)})."
+            )
+    if "name" not in seen or "location" not in seen:
+        raise ValueError(
+            f"Native socket configuration '{xml_path}' requires both '<name>' and '<location>' elements."
+        )
+
+    base_dir = str(host_ctx.get("wazuh_agent_base_dir") or "/var/ossec").rstrip("/")
+    return {
+        "api_version": "soc5.config/v1",
+        "id": comp_id,
+        "description": f"Native XML socket instance '{comp_id}' compiled from {os.path.basename(xml_path)}",
+        "domain": "wazuh_local_config",
+        "enabled_by_default": False,
+        "restart_required": True,
+        "validation_profile": "wazuh_agent_xml",
+        "dependencies": [],
+        "conflicts": [],
+        "target": {
+            "path": f"{base_dir}/etc/ossec.conf",
+            "format": "xml",
+            "create_if_missing": False,
+        },
+        "operations": [
+            {
+                "op": "xml_managed_block",
+                "root": "ossec_config",
+                "section": "socket",
+                "block_id": comp_id,
+                "state": "present",
+                "xml_snippet": raw_xml,
+            }
+        ],
+    }
+
+
 def compile_native_removal_unit(comp_id: str, host_ctx: dict) -> dict:
-    """Compile an explicit removal unit for a permitted opt-in native component."""
+    """Compile an explicit, ownership-safe removal unit for a permitted opt-in native component."""
+    base_dir = str(host_ctx.get("wazuh_agent_base_dir") or "/var/ossec").rstrip("/")
+    multi = parse_multi_instance_id(comp_id)
+    if multi is not None:
+        section, _ = multi
+        return {
+            "api_version": "soc5.config/v1",
+            "id": f"remove-{comp_id}",
+            "description": f"Explicit ownership-safe removal of SOC5-managed <{section}> block '{comp_id}'",
+            "domain": "wazuh_local_config",
+            "enabled_by_default": False,
+            "restart_required": True,
+            "validation_profile": "wazuh_agent_xml",
+            "dependencies": [],
+            "conflicts": [comp_id],
+            "target": {
+                "path": f"{base_dir}/etc/ossec.conf",
+                "format": "xml",
+                "create_if_missing": False,
+            },
+            "operations": [
+                {
+                    "op": "xml_managed_block",
+                    "root": "ossec_config",
+                    "section": section,
+                    "block_id": comp_id,
+                    "state": "absent",
+                }
+            ],
+        }
     if comp_id in DEFERRED_REMOVAL_REASONS:
         raise ValueError(DEFERRED_REMOVAL_REASONS[comp_id])
     if comp_id not in REMOVABLE_NATIVE_COMPONENTS:
         raise ValueError(
             f"Explicit removal of configuration component '{comp_id}' is not permitted "
-            f"(allowed removable components: {sorted(REMOVABLE_NATIVE_COMPONENTS)})."
+            f"(allowed removable components: {sorted(REMOVABLE_NATIVE_COMPONENTS)} plus multi-instance <localfile|wodle|socket>/<name>)."
         )
-    base_dir = str(host_ctx.get("wazuh_agent_base_dir") or "/var/ossec").rstrip("/")
     if comp_id == "logging":
         return {
             "api_version": "soc5.config/v1",
@@ -886,6 +1144,15 @@ def compile_native_removal_unit(comp_id: str, host_ctx: dict) -> dict:
 
 def compile_native_unit(comp_id: str, file_path: str, fmt: str, host_ctx: dict) -> dict:
     """Dispatch a resolved native .xml/.conf file to the thin Controller-side adapter."""
+    multi = parse_multi_instance_id(comp_id)
+    if multi is not None and fmt == "native_xml":
+        section, _ = multi
+        if section == "localfile":
+            return compile_native_localfile_xml(comp_id, file_path, host_ctx)
+        if section == "wodle":
+            return compile_native_wodle_xml(comp_id, file_path, host_ctx)
+        if section == "socket":
+            return compile_native_socket_xml(comp_id, file_path, host_ctx)
     if comp_id == "logging" and fmt == "native_xml":
         return compile_native_logging_xml(file_path, host_ctx)
     if comp_id == "internal-options" and fmt == "native_conf":
@@ -900,7 +1167,8 @@ def compile_native_unit(comp_id: str, file_path: str, fmt: str, host_ctx: dict) 
         return compile_native_agent_upgrade_xml(file_path, host_ctx)
     raise ValueError(
         f"Unsupported native configuration '{comp_id}' ({os.path.basename(file_path)}): "
-        f"supported native components are {sorted(SUPPORTED_NATIVE_COMPONENTS)}."
+        f"supported native components are {sorted(SUPPORTED_NATIVE_COMPONENTS)} "
+        f"and multi-instance <{'|'.join(sorted(MULTI_INSTANCE_SECTIONS))}>/<name>."
     )
 
 
