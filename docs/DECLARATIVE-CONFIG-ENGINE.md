@@ -65,14 +65,20 @@ Each file under `configurations/*.yml` defines:
 
 ---
 
-## 4. Native XML/CONF Input (Step 1 Pilot), Precedence & Selection
+## 4. Native XML/CONF Input (Steps 1 & 2), Precedence & Selection
 
-Administrators can author supported local Wazuh settings directly in their native formats without writing custom YAML operation lists, compiled on the Controller by the thin adapter in `roles/soc5_config_engine/files/compile_plan.py` and executed through the exact same guarded `config_engine.py` pipeline:
+Administrators can author all six endpoint-local Wazuh configuration components directly in their native formats without writing custom YAML operation lists, compiled on the Controller by the thin adapter in `roles/soc5_config_engine/files/compile_plan.py` and executed through the exact same guarded `config_engine.py` pipeline:
 
-- **Step 1 supported native components:**
-  - `logging` → `logging.xml` (e.g. `configurations/common/logging.xml`, `configurations/ubuntu24/logging.xml`)
-  - `internal-options` → `internal-options.conf` (e.g. `configurations/common/internal-options.conf`)
-- **Backward compatibility:** All six existing YAML units (`active-response-posture`, `agent-upgrade-wpk`, `local-internal-options-baseline`, `logging-format`, `agent-labels`, `agent-local-flags`) remain fully supported during incremental migration. Native `internal-options.conf` writes inside the same managed block (`SOC5-LOCAL-INTERNAL-OPTIONS-BASELINE`) as `local-internal-options-baseline` for seamless zero-diff transitions.
+| Native Component | Native File (`configurations/common/...`) | Legacy YAML Equivalent (Retained) | Removable via `soc5_config_remove`? | Notes |
+| :--- | :--- | :--- | :---: | :--- |
+| `logging` | `common/logging.xml` (`ubuntu24/logging.xml`) | `logging-format.yml` | Yes | `<logging><log_format>plain\|json\|plain,json</log_format></logging>` |
+| `internal-options` | `common/internal-options.conf` | `local-internal-options-baseline.yml` | No (locked) | Enforces `rootcheck.max_pid=32768`, 3× `*.remote_commands=0`, `wazuh_modules.unmask_credentials=0`; shares block `SOC5-LOCAL-INTERNAL-OPTIONS-BASELINE` |
+| `active-response` | `common/active-response.xml` | `active-response-posture.yml` | No (posture) | Default `<active-response><disabled>yes</disabled></active-response>`; optional `<repeated_offenders>`; rejects legacy WPK CA tags |
+| `labels` | `common/labels.xml` | `agent-labels.yml` | Yes | Opt-in `<labels><label key="..." [hidden="yes\|no"]>...</label></labels>` (empty `common/labels.xml` is a safe no-op until overridden) |
+| `agent-local-flags` | `common/agent-local-flags.xml` | `agent-local-flags.yml` | Yes | Opt-in local-only `<agent>` flags (`config-profile`, `notify_time`, `auto_restart`, `stats_report`, `config_report`); rejects all protected `<agent>` children (`manager`, `ssl`, `enrollment`, `batch`, etc.) |
+| `agent-upgrade` | `common/agent-upgrade.xml` | `agent-upgrade-wpk.yml` | No (posture) | Keeps native WPK upgrades & CA verification enabled; omitting `<ca_store>` preserves existing/migrated custom CA stores (`etc/wpk_root.pem` fallback); strips & rejects banned 4.x `notification_wait_*` tags |
+
+- **Backward compatibility during migration:** All six legacy YAML files (`configurations/*.yml`) remain intact and supported until live migration equivalence is confirmed on all target OSs. Shared-ID callers passing `soc5_config_overrides['agent-local-flags']` fall back cleanly to `agent-local-flags.yml` unless an explicit host/group/OS native override also exists (which fails closed as a conflict). Selecting a native component alongside its legacy alias in the same run fails closed.
 
 ### Deterministic 5-Tier File Precedence (One Authoritative Source per Component)
 
@@ -97,34 +103,40 @@ Effective additive list = `(base + os + class + env + host) | unique | differenc
 
 ### Independent Targeting & Explicit Removal
 
-- **Select 1 native or legacy unit (never modifies/deletes omitted units):**
-  `-e '{"soc5_config_select": ["logging"]}'` or `-e '{"soc5_config_select": ["internal-options"]}'`
-- **Explicitly remove a permitted opt-in component (`logging` in Step 1):**
-  `-e '{"soc5_config_remove": ["logging"]}'` *(omitting a component from selection never removes it)*
+- **Select 1 or more native components (never modifies/deletes omitted units):**
+  `-e '{"soc5_config_select": ["active-response", "agent-upgrade", "internal-options"]}'`
+  `-e '{"soc5_config_select": ["logging"]}'`
+- **Explicitly remove permitted opt-in components (`logging`, `labels`, `agent-local-flags`):**
+  `-e '{"soc5_config_remove": ["logging"]}'` or `-e '{"soc5_config_remove": ["labels", "agent-local-flags"]}'` *(omitting a component from selection never removes it)*
 - **Explicit single-group native file override:**
-  `-e soc5_config_group_override=staging -e '{"soc5_config_select": ["logging"]}'`
+  `-e soc5_config_group_override=staging -e '{"soc5_config_select": ["labels"]}'`
 - **APT-only execution (zero unrelated config changes, zero service restart):**
   `-e wazuh_local_config_apt_only=true -e wazuh_local_config_apt_protection_state=present` (or `absent`)
 - **Batched host/group rollout:** `--limit <host_or_group> -e soc5_configure_serial=1`
 
-### Step 1 Known Limitations
+### Current Scope & Retained Boundaries
 
-- Only `logging.xml` and `internal-options.conf` are supported as native inputs in Step 1; all other components (`active-response-posture`, `agent-upgrade-wpk`, `agent-labels`, `agent-local-flags`) continue using their existing YAML units until Step 2 migration. Unsupported native files fail explicitly at compile time.
+- Legacy YAML units remain retained alongside native XML/CONF files until live migration equivalence is verified on all three target operating systems.
+- Unsupported native files (e.g., Manager-owned `<syscheck>` or unknown XML sections) fail explicitly at compile time.
 - Remaining documented (unimplemented) Wazuh 5.0 local-only configuration gaps (local `<localfile>` commands, `<wodle name="command">`, `<socket>`, local SCA policies, custom Active Response executables) are tracked in `docs/CONFIGURATION-OWNERSHIP.md` Section 6.
 
 ---
 
 ## 5. Verification Status & Retained Outstanding Requirements
 
-- **Final tested Slice 4 commit:** `0368075` (building on live-verified `8a548cf`) on `feat/wazuh-local-config`, merged into `main`.
+- **Slice 4 baseline accepted:** `0368075` merged into `main`.
+- **Step 1 native pilot (`logging.xml`, `internal-options.conf`) accepted:** `f20822a` live-verified across Ubuntu 24.04, Ubuntu 26.04, and Debian 13 (idempotent `changed=0`, zero stale leases) and merged into `main` (`8fa691a`).
+- **Step 2 native XML migration (`active-response.xml`, `labels.xml`, `agent-local-flags.xml`, `agent-upgrade.xml`):** Dev-VM unit (`test_native_config_step2.py`) and real Ansible integration (`test_native_config_step2.yml`) equivalence verified; pending live lab acceptance before merging into `main`.
 - **APT protection default:** `wazuh_local_config_apt_protection_state: "unmanaged"` and `wazuh_local_config_apt_only: false` remain unchanged by default in `roles/wazuh_local_config/defaults/main.yml`.
 
 | Area | Verification Scope | Status |
 | :--- | :--- | :--- |
 | **Isolated staged validation** (4 `-c` daemons + private mount namespace `wazuh-modulesd -t`) | **Live lab** (Ubuntu 24.04, Ubuntu 26.04, Debian 13.8) + unit/integration | **Live verified** |
 | **Baseline deployment, 3-host idempotency, & Core Validation (Layers 1–4)** | **Live lab** (Ubuntu 24.04, Ubuntu 26.04, Debian 13.8 — accepted on `0368075`) + unit/integration | **Live verified & accepted** |
+| **Step 1 native `logging.xml` & `internal-options.conf` pilot** | **Live lab** (Ubuntu 24.04, Ubuntu 26.04, Debian 13 — accepted on `f20822a`, merged `8fa691a`) + unit/integration | **Live verified & merged** |
+| **Step 2 native XML migration (`active-response`, `labels`, `agent-local-flags`, `agent-upgrade`)** | Dev-VM unit (`test_native_config_step2.py`) + real Ansible integration (`test_native_config_step2.yml`) byte-for-byte equivalence | **Automated verified; pending live lab acceptance** |
 | **APT-only dry-run (`wazuh_local_config_apt_only=true`)** | **Live lab** (3-host dry-run accepted on `0368075`, zero unrelated config changes, zero service restart) + real Ansible integration | **Live dry-run accepted** *(APT protection remains `unmanaged` by default)* |
 | **YAML-only extensibility, overlap/conflict rejection, unmanaged preservation** | Dev-VM unit (`test_config_engine.py`) + real Ansible integration (`test_wazuh_local_config.yml`) | **Automated verified** |
-| **Full-lifecycle transaction lease & `always:` cleanup** (apply → restart → Core Validation → rollback) | Dev-VM unit + real Ansible integration (`test_wazuh_local_config.yml`: concurrent intruder blocked during restart; `.lease` removed in `always:`); exercised in accepted 3-host `0368075` run | **Automated verified & exercised in accepted live run** |
+| **Full-lifecycle transaction lease & `always:` cleanup** (apply → restart → Core Validation → rollback) | Dev-VM unit + real Ansible integration + live lab runs (`0368075`, `f20822a`) | **Verified in automated & live runs** |
 | **Rollback recovery (`rollback_verified_recovered` & `rollback_failed_manual_intervention_required`)** | **Simulated only** (dev-VM unit + real Ansible integration against mock fixtures) | **Simulated verified; live lab fault-injection recovery testing not yet executed** |
 | **WPK upgrade compatibility with APT upgrade protection** | Live WPK upgrade test with `/etc/apt/preferences.d/99-soc5-wazuh-agent` active | **Outstanding requirement** (`wazuh_local_config_apt_protection_state` remains `unmanaged` by default until proven in lab) |

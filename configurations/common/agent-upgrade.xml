@@ -1,0 +1,10 @@
+<agent-upgrade>
+  <enabled>yes</enabled>
+  <ca_verification>
+    <enabled>yes</enabled>
+    <!-- Omit <ca_store> here to preserve existing or migrated custom WPK CA stores
+         (falls back to etc/wpk_root.pem only when no <ca_store> is present).
+         Add one or more <ca_store>path</ca_store> elements in an override file
+         to explicitly replace the CA store list. -->
+  </ca_verification>
+</agent-upgrade>

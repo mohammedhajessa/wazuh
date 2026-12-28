@@ -22,8 +22,18 @@ import re
 import xml.etree.ElementTree as ET
 
 import yaml
-from jinja2 import StrictUndefined
+from jinja2 import Environment, StrictUndefined
 from jinja2.nativetypes import NativeEnvironment
+
+
+class Soc5PlainEnvironment(Environment):
+    """Prefer mapping key lookup over dict methods (matches Ansible Jinja2 semantics)."""
+
+    def getattr(self, obj, attribute):
+        if isinstance(obj, dict) and attribute in obj:
+            return obj[attribute]
+        return super().getattr(obj, attribute)
+
 
 class Soc5NativeEnvironment(NativeEnvironment):
     """Prefer mapping key lookup over dict methods (matches Ansible Jinja2 semantics)."""
@@ -34,17 +44,51 @@ class Soc5NativeEnvironment(NativeEnvironment):
         return super().getattr(obj, attribute)
 
 
+PLAIN_ENV = Soc5PlainEnvironment(undefined=StrictUndefined)
 NATIVE_ENV = Soc5NativeEnvironment(undefined=StrictUndefined)
 
-# Step 1 Pilot: native XML & CONF components supported by the thin Controller-side adapter
-SUPPORTED_NATIVE_COMPONENTS = frozenset({"logging", "internal-options"})
-REMOVABLE_NATIVE_COMPONENTS = frozenset({"logging"})
+# Native XML & CONF components supported by the thin Controller-side adapter (Steps 1 & 2)
+SUPPORTED_NATIVE_COMPONENTS = frozenset({
+    "logging",
+    "internal-options",
+    "active-response",
+    "labels",
+    "agent-local-flags",
+    "agent-upgrade",
+})
+REMOVABLE_NATIVE_COMPONENTS = frozenset({
+    "logging",
+    "labels",
+    "agent-local-flags",
+})
 NATIVE_TO_LEGACY_ALIAS = {
     "logging": "logging-format",
     "internal-options": "local-internal-options-baseline",
+    "active-response": "active-response-posture",
+    "labels": "agent-labels",
+    "agent-upgrade": "agent-upgrade-wpk",
 }
 LEGACY_TO_NATIVE_ALIAS = {v: k for k, v in NATIVE_TO_LEGACY_ALIAS.items()}
 ALLOWED_LOG_FORMATS = ("plain", "json", "plain,json")
+PROTECTED_AGENT_CHILDREN = frozenset({
+    "manager",
+    "ssl",
+    "enrollment",
+    "batch",
+    "server",
+    "disable-active-response",
+    "local_ip",
+    "time-reconnect",
+    "ip_update_interval",
+    "force_reconnect_interval",
+    "crypto_method",
+    "protocol",
+})
+BANNED_AGENT_UPGRADE_CHILDREN = frozenset({
+    "notification_wait_start",
+    "notification_wait_max",
+    "notification_wait_factor",
+})
 KV_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
@@ -62,7 +106,10 @@ def deep_merge(base: dict, override: dict) -> dict:
 def render_recursive(obj: object, ctx: dict) -> object:
     if isinstance(obj, str):
         if "{{" in obj or "{%" in obj:
-            return NATIVE_ENV.from_string(obj).render(**ctx)
+            val = NATIVE_ENV.from_string(obj).render(**ctx)
+            if isinstance(val, tuple):
+                return PLAIN_ENV.from_string(obj).render(**ctx)
+            return val
         return obj
     if isinstance(obj, list):
         return [render_recursive(item, ctx) for item in obj]
@@ -319,6 +366,460 @@ def compile_native_internal_options_conf(conf_path: str, host_ctx: dict) -> dict
     }
 
 
+def _parse_native_xml_root(xml_path: str, expected_tag: str, label: str) -> ET.Element:
+    with open(xml_path, "r", encoding="utf-8") as fh:
+        raw_xml = fh.read()
+    try:
+        root = ET.fromstring(raw_xml)
+    except ET.ParseError as exc:
+        raise ValueError(f"Malformed XML in native {label} configuration '{xml_path}': {exc}") from exc
+    if root.tag != expected_tag:
+        raise ValueError(
+            f"Native {label} configuration '{xml_path}' must have root element '<{expected_tag}>', got '<{root.tag}>'."
+        )
+    if root.attrib:
+        raise ValueError(
+            f"Native {label} configuration '{xml_path}' does not allow attributes on '<{expected_tag}>': {root.attrib}."
+        )
+    return root
+
+
+def _require_scalar_text(el: ET.Element, xml_path: str) -> str:
+    if el.attrib or list(el):
+        raise ValueError(
+            f"Element '<{el.tag}>' in '{xml_path}' must be a plain text scalar without attributes or child elements."
+        )
+    val = (el.text or "").strip()
+    if not val:
+        raise ValueError(f"Element '<{el.tag}>' in '{xml_path}' must not be empty.")
+    return val
+
+
+def _normalize_yes_no(val: str, tag_name: str, xml_path: str) -> str:
+    low = val.strip().lower()
+    if low not in ("yes", "no"):
+        raise ValueError(f"Invalid '<{tag_name}>' value '{val}' in '{xml_path}' (allowed: yes, no).")
+    return low
+
+
+def _require_positive_int(val: str, tag_name: str, xml_path: str) -> str:
+    try:
+        iv = int(val)
+    except ValueError as exc:
+        raise ValueError(f"Invalid '<{tag_name}>' value '{val}' in '{xml_path}' (expected positive integer).") from exc
+    if iv <= 0:
+        raise ValueError(f"Invalid '<{tag_name}>' value '{val}' in '{xml_path}' (must be > 0).")
+    return str(iv)
+
+
+def compile_native_active_response_xml(xml_path: str, host_ctx: dict) -> dict:
+    """Thin adapter: translate native `active-response.xml` into standard soc5.config/v1 XML operations."""
+    root = _parse_native_xml_root(xml_path, "active-response", "active-response")
+    children = list(root)
+    if not children:
+        raise ValueError(
+            f"Native active-response configuration '{xml_path}' must contain at least '<disabled>' or '<repeated_offenders>'."
+        )
+
+    seen_tags: set[str] = set()
+    disabled_val: str | None = None
+    repeated_offenders_val: str | None = None
+
+    for child in children:
+        tag = child.tag
+        if tag in ("ca_store", "ca_verification"):
+            raise ValueError(
+                f"Legacy WPK CA element '<{tag}>' is not permitted in native '{xml_path}'; "
+                f"manage WPK CA verification in 'agent-upgrade.xml' instead."
+            )
+        if tag not in ("disabled", "repeated_offenders"):
+            raise ValueError(
+                f"Unsupported element '<{tag}>' inside native active-response configuration '{xml_path}' "
+                f"(allowed: <disabled>, <repeated_offenders>)."
+            )
+        if tag in seen_tags:
+            raise ValueError(f"Duplicate '<{tag}>' element in native active-response configuration '{xml_path}'.")
+        seen_tags.add(tag)
+
+        val = _require_scalar_text(child, xml_path)
+        if tag == "disabled":
+            disabled_val = _normalize_yes_no(val, "disabled", xml_path)
+        elif tag == "repeated_offenders":
+            repeated_offenders_val = val
+
+    operations: list[dict] = []
+    if disabled_val is not None:
+        operations.append({
+            "op": "xml_set_text",
+            "selector": {
+                "root": "ossec_config",
+                "path": "active-response",
+                "match_policy": "all",
+                "create_in": "last_root",
+            },
+            "child": "disabled",
+            "value": disabled_val,
+            "value_type": "yes_no",
+        })
+    if repeated_offenders_val is not None:
+        sel: dict = {
+            "root": "ossec_config",
+            "path": "active-response",
+            "match_policy": "all",
+        }
+        if disabled_val is None:
+            sel["create_in"] = "last_root"
+        operations.append({
+            "op": "xml_set_text",
+            "selector": sel,
+            "child": "repeated_offenders",
+            "value": repeated_offenders_val,
+        })
+
+    base_dir = str(host_ctx.get("wazuh_agent_base_dir") or "/var/ossec").rstrip("/")
+    return {
+        "api_version": "soc5.config/v1",
+        "id": "active-response",
+        "description": f"Native XML active-response configuration compiled from {os.path.basename(xml_path)}",
+        "domain": "wazuh_local_config",
+        "enabled_by_default": False,
+        "restart_required": True,
+        "validation_profile": "wazuh_agent_xml",
+        "dependencies": [],
+        "conflicts": ["active-response-posture"],
+        "target": {
+            "path": f"{base_dir}/etc/ossec.conf",
+            "format": "xml",
+            "create_if_missing": False,
+        },
+        "operations": operations,
+    }
+
+
+def compile_native_labels_xml(xml_path: str, host_ctx: dict) -> dict:
+    """Thin adapter: translate native `labels.xml` into standard soc5.config/v1 XML operations."""
+    root = _parse_native_xml_root(xml_path, "labels", "labels")
+    items: list[dict] = []
+
+    for child in list(root):
+        if child.tag != "label":
+            raise ValueError(
+                f"Unsupported element '<{child.tag}>' inside native labels configuration '{xml_path}' "
+                f"(only '<label key=\"...\">' elements are permitted)."
+            )
+        if list(child):
+            raise ValueError(
+                f"Element '<label>' in '{xml_path}' must not contain nested child elements."
+            )
+        unknown_attrs = sorted(set(child.attrib.keys()) - {"key", "hidden"})
+        if unknown_attrs:
+            raise ValueError(
+                f"Unsupported attribute(s) {unknown_attrs} on '<label>' in '{xml_path}' "
+                f"(allowed attributes: key, hidden)."
+            )
+        key_val = str(child.attrib.get("key") or "").strip()
+        if not key_val:
+            raise ValueError(f"Element '<label>' in '{xml_path}' requires a non-empty 'key' attribute.")
+
+        item: dict = {
+            "key": key_val,
+            "value": (child.text or "").strip(),
+        }
+        if "hidden" in child.attrib:
+            item["hidden"] = _normalize_yes_no(str(child.attrib["hidden"]), "label/@hidden", xml_path)
+        items.append(item)
+
+    operations: list[dict] = []
+    if items:
+        operations.append({
+            "op": "xml_replace_children",
+            "selector": {
+                "root": "ossec_config",
+                "path": "labels",
+                "match_policy": "last",
+                "create_in": "last_root",
+            },
+            "child_tag": "label",
+            "items_schema": "text_with_attributes",
+            "required_attributes": ["key"],
+            "items": items,
+        })
+
+    base_dir = str(host_ctx.get("wazuh_agent_base_dir") or "/var/ossec").rstrip("/")
+    return {
+        "api_version": "soc5.config/v1",
+        "id": "labels",
+        "description": f"Native XML labels configuration compiled from {os.path.basename(xml_path)}",
+        "domain": "wazuh_local_config",
+        "enabled_by_default": False,
+        "restart_required": True,
+        "validation_profile": "wazuh_agent_xml",
+        "dependencies": [],
+        "conflicts": ["agent-labels"],
+        "target": {
+            "path": f"{base_dir}/etc/ossec.conf",
+            "format": "xml",
+            "create_if_missing": False,
+        },
+        "operations": operations,
+    }
+
+
+def compile_native_agent_local_flags_xml(xml_path: str, host_ctx: dict) -> dict:
+    """Thin adapter: translate native `agent-local-flags.xml` (<agent>) into local-only XML operations."""
+    root = _parse_native_xml_root(xml_path, "agent", "agent-local-flags")
+    allowed_direct = {"config-profile", "notify_time", "auto_restart"}
+    allowed_nested = {"stats_report", "config_report"}
+    seen_tags: set[str] = set()
+    operations: list[dict] = []
+
+    for child in list(root):
+        tag = child.tag
+        if tag in PROTECTED_AGENT_CHILDREN:
+            raise ValueError(
+                f"Ownership policy violation in native '{xml_path}': protected '<agent><{tag}>' element "
+                f"is forbidden in agent-local-flags.xml."
+            )
+        if tag not in allowed_direct and tag not in allowed_nested:
+            raise ValueError(
+                f"Unsupported element '<{tag}>' inside native agent-local-flags configuration '{xml_path}' "
+                f"(allowed: config-profile, notify_time, auto_restart, stats_report, config_report)."
+            )
+        if tag in seen_tags:
+            raise ValueError(f"Duplicate '<{tag}>' element in native agent-local-flags configuration '{xml_path}'.")
+        seen_tags.add(tag)
+
+        if tag in allowed_direct:
+            val = _require_scalar_text(child, xml_path)
+            op: dict = {
+                "op": "xml_set_text",
+                "selector": {
+                    "root": "ossec_config",
+                    "path": "agent",
+                    "has_child": "manager",
+                    "match_policy": "first",
+                },
+                "child": tag,
+                "value": val,
+            }
+            if tag == "notify_time":
+                op["value"] = _require_positive_int(val, "notify_time", xml_path)
+                op["value_type"] = "positive_int"
+            elif tag == "auto_restart":
+                op["value"] = _normalize_yes_no(val, "auto_restart", xml_path)
+                op["value_type"] = "yes_no"
+            operations.append(op)
+        else:
+            if child.attrib:
+                raise ValueError(
+                    f"Element '<{tag}>' in '{xml_path}' does not allow attributes: {child.attrib}."
+                )
+            sub_children = list(child)
+            if not sub_children:
+                raise ValueError(
+                    f"Element '<{tag}>' in '{xml_path}' must contain at least '<enabled>' or '<interval>'."
+                )
+            seen_sub: set[str] = set()
+            for sub in sub_children:
+                stag = sub.tag
+                if stag not in ("enabled", "interval"):
+                    raise ValueError(
+                        f"Unsupported element '<{stag}>' inside '<{tag}>' in '{xml_path}' "
+                        f"(allowed: <enabled>, <interval>)."
+                    )
+                if stag in seen_sub:
+                    raise ValueError(f"Duplicate '<{stag}>' inside '<{tag}>' in '{xml_path}'.")
+                seen_sub.add(stag)
+                sval = _require_scalar_text(sub, xml_path)
+                sub_op: dict = {
+                    "op": "xml_set_text",
+                    "selector": {
+                        "root": "ossec_config",
+                        "path": f"agent/{tag}",
+                        "parent_has_child": "manager",
+                        "match_policy": "last",
+                        "create_in": "parent",
+                    },
+                    "child": stag,
+                    "value": sval,
+                }
+                if stag == "enabled":
+                    sub_op["value"] = _normalize_yes_no(sval, f"{tag}/{stag}", xml_path)
+                    sub_op["value_type"] = "yes_no"
+                operations.append(sub_op)
+
+    base_dir = str(host_ctx.get("wazuh_agent_base_dir") or "/var/ossec").rstrip("/")
+    return {
+        "api_version": "soc5.config/v1",
+        "id": "agent-local-flags",
+        "description": f"Native XML agent-local-flags configuration compiled from {os.path.basename(xml_path)}",
+        "domain": "wazuh_local_config",
+        "enabled_by_default": False,
+        "restart_required": True,
+        "validation_profile": "wazuh_agent_xml",
+        "dependencies": [],
+        "conflicts": [],
+        "target": {
+            "path": f"{base_dir}/etc/ossec.conf",
+            "format": "xml",
+            "create_if_missing": False,
+        },
+        "operations": operations,
+    }
+
+
+def compile_native_agent_upgrade_xml(xml_path: str, host_ctx: dict) -> dict:
+    """Thin adapter: translate native `agent-upgrade.xml` into standard soc5.config/v1 XML operations."""
+    root = _parse_native_xml_root(xml_path, "agent-upgrade", "agent-upgrade")
+    children = list(root)
+    if not children:
+        raise ValueError(f"Native agent-upgrade configuration '{xml_path}' must contain '<enabled>'.")
+
+    seen_tags: set[str] = set()
+    enabled_val: str | None = None
+    has_ca_verification = False
+    ca_verify_enabled: str | None = None
+    ca_stores: list[str] = []
+
+    for child in children:
+        tag = child.tag
+        if tag in BANNED_AGENT_UPGRADE_CHILDREN:
+            raise ValueError(
+                f"Banned Wazuh 4.x element '<{tag}>' is forbidden in Wazuh 5.0 native '{xml_path}'."
+            )
+        if tag not in ("enabled", "ca_verification"):
+            raise ValueError(
+                f"Unsupported element '<{tag}>' inside native agent-upgrade configuration '{xml_path}' "
+                f"(allowed: <enabled>, <ca_verification>)."
+            )
+        if tag in seen_tags:
+            raise ValueError(f"Duplicate '<{tag}>' element in native agent-upgrade configuration '{xml_path}'.")
+        seen_tags.add(tag)
+
+        if tag == "enabled":
+            enabled_val = _normalize_yes_no(_require_scalar_text(child, xml_path), "enabled", xml_path)
+        elif tag == "ca_verification":
+            if child.attrib:
+                raise ValueError(
+                    f"Element '<ca_verification>' in '{xml_path}' does not allow attributes: {child.attrib}."
+                )
+            has_ca_verification = True
+            seen_cv_enabled = False
+            for sub in list(child):
+                if sub.tag == "enabled":
+                    if seen_cv_enabled:
+                        raise ValueError(f"Duplicate '<enabled>' inside '<ca_verification>' in '{xml_path}'.")
+                    seen_cv_enabled = True
+                    ca_verify_enabled = _normalize_yes_no(
+                        _require_scalar_text(sub, xml_path), "ca_verification/enabled", xml_path
+                    )
+                elif sub.tag == "ca_store":
+                    store_val = _require_scalar_text(sub, xml_path)
+                    if store_val not in ca_stores:
+                        ca_stores.append(store_val)
+                else:
+                    raise ValueError(
+                        f"Unsupported element '<{sub.tag}>' inside '<ca_verification>' in '{xml_path}' "
+                        f"(allowed: <enabled>, <ca_store>)."
+                    )
+            if ca_verify_enabled is None:
+                raise ValueError(
+                    f"Element '<ca_verification>' in '{xml_path}' requires '<enabled>yes|no</enabled>'."
+                )
+            if ca_verify_enabled == "no" and ca_stores:
+                raise ValueError(
+                    f"Contradictory '<ca_verification>' in '{xml_path}': '<enabled>no</enabled>' cannot specify '<ca_store>' entries."
+                )
+
+    if enabled_val is None:
+        raise ValueError(f"Native agent-upgrade configuration '{xml_path}' requires '<enabled>yes|no</enabled>'.")
+
+    operations: list[dict] = [
+        {
+            "op": "xml_ensure_absent",
+            "selector": {
+                "root": "ossec_config",
+                "path": "agent-upgrade",
+                "match_policy": "all",
+            },
+            "children": [
+                "notification_wait_start",
+                "notification_wait_max",
+                "notification_wait_factor",
+            ],
+        },
+        {
+            "op": "xml_set_text",
+            "selector": {
+                "root": "ossec_config",
+                "path": "agent-upgrade",
+                "match_policy": "last",
+                "create_in": "last_root",
+            },
+            "child": "enabled",
+            "value": enabled_val,
+            "value_type": "yes_no",
+        },
+    ]
+
+    if has_ca_verification and ca_verify_enabled is not None:
+        operations.append({
+            "op": "xml_set_text",
+            "selector": {
+                "root": "ossec_config",
+                "path": "agent-upgrade/ca_verification",
+                "match_policy": "last",
+                "create_in": "parent",
+            },
+            "child": "enabled",
+            "value": ca_verify_enabled,
+            "value_type": "yes_no",
+        })
+        if ca_verify_enabled == "yes":
+            operations.append({
+                "op": "xml_replace_children",
+                "selector": {
+                    "root": "ossec_config",
+                    "path": "agent-upgrade/ca_verification",
+                    "match_policy": "last",
+                },
+                "child_tag": "ca_store",
+                "items_schema": "scalar",
+                "items": ca_stores,
+                "preserve_existing_when_empty": True,
+                "fallback_items": ["etc/wpk_root.pem"],
+            })
+        else:
+            operations.append({
+                "op": "xml_ensure_absent",
+                "selector": {
+                    "root": "ossec_config",
+                    "path": "agent-upgrade/ca_verification",
+                    "match_policy": "last",
+                },
+                "children": ["ca_store"],
+            })
+
+    base_dir = str(host_ctx.get("wazuh_agent_base_dir") or "/var/ossec").rstrip("/")
+    return {
+        "api_version": "soc5.config/v1",
+        "id": "agent-upgrade",
+        "description": f"Native XML agent-upgrade configuration compiled from {os.path.basename(xml_path)}",
+        "domain": "wazuh_local_config",
+        "enabled_by_default": False,
+        "restart_required": True,
+        "validation_profile": "wazuh_agent_xml",
+        "dependencies": [],
+        "conflicts": ["agent-upgrade-wpk"],
+        "target": {
+            "path": f"{base_dir}/etc/ossec.conf",
+            "format": "xml",
+            "create_if_missing": False,
+        },
+        "operations": operations,
+    }
+
+
 def compile_native_removal_unit(comp_id: str, host_ctx: dict) -> dict:
     """Compile an explicit removal unit for a permitted opt-in native component."""
     if comp_id not in REMOVABLE_NATIVE_COMPONENTS:
@@ -364,18 +865,98 @@ def compile_native_removal_unit(comp_id: str, host_ctx: dict) -> dict:
                 },
             ],
         }
+    if comp_id == "labels":
+        return {
+            "api_version": "soc5.config/v1",
+            "id": f"remove-{comp_id}",
+            "description": "Explicit removal of local <labels><label> entries (preserves unmanaged children)",
+            "domain": "wazuh_local_config",
+            "enabled_by_default": False,
+            "restart_required": True,
+            "validation_profile": "wazuh_agent_xml",
+            "dependencies": [],
+            "conflicts": ["labels", "agent-labels"],
+            "target": {
+                "path": f"{base_dir}/etc/ossec.conf",
+                "format": "xml",
+                "create_if_missing": False,
+            },
+            "operations": [
+                {
+                    "op": "xml_ensure_absent",
+                    "selector": {
+                        "root": "ossec_config",
+                        "path": "labels",
+                        "match_policy": "all",
+                    },
+                    "children": ["label"],
+                },
+                {
+                    "op": "xml_ensure_absent",
+                    "selector": {
+                        "root": "ossec_config",
+                        "path": "labels",
+                        "match_policy": "all",
+                    },
+                    "preserve_unmanaged_children": True,
+                },
+            ],
+        }
+    if comp_id == "agent-local-flags":
+        return {
+            "api_version": "soc5.config/v1",
+            "id": f"remove-{comp_id}",
+            "description": "Explicit removal of local-only <agent> flags (preserves manager, ssl, enrollment, batch)",
+            "domain": "wazuh_local_config",
+            "enabled_by_default": False,
+            "restart_required": True,
+            "validation_profile": "wazuh_agent_xml",
+            "dependencies": [],
+            "conflicts": ["agent-local-flags"],
+            "target": {
+                "path": f"{base_dir}/etc/ossec.conf",
+                "format": "xml",
+                "create_if_missing": False,
+            },
+            "operations": [
+                {
+                    "op": "xml_ensure_absent",
+                    "selector": {
+                        "root": "ossec_config",
+                        "path": "agent",
+                        "has_child": "manager",
+                        "match_policy": "first",
+                    },
+                    "children": [
+                        "config-profile",
+                        "notify_time",
+                        "auto_restart",
+                        "stats_report",
+                        "config_report",
+                    ],
+                },
+            ],
+        }
     raise ValueError(f"Unsupported removal component '{comp_id}'.")
 
 
 def compile_native_unit(comp_id: str, file_path: str, fmt: str, host_ctx: dict) -> dict:
-    """Dispatch a resolved native .xml/.conf file to the Step 1 thin adapter."""
+    """Dispatch a resolved native .xml/.conf file to the thin Controller-side adapter."""
     if comp_id == "logging" and fmt == "native_xml":
         return compile_native_logging_xml(file_path, host_ctx)
     if comp_id == "internal-options" and fmt == "native_conf":
         return compile_native_internal_options_conf(file_path, host_ctx)
+    if comp_id == "active-response" and fmt == "native_xml":
+        return compile_native_active_response_xml(file_path, host_ctx)
+    if comp_id == "labels" and fmt == "native_xml":
+        return compile_native_labels_xml(file_path, host_ctx)
+    if comp_id == "agent-local-flags" and fmt == "native_xml":
+        return compile_native_agent_local_flags_xml(file_path, host_ctx)
+    if comp_id == "agent-upgrade" and fmt == "native_xml":
+        return compile_native_agent_upgrade_xml(file_path, host_ctx)
     raise ValueError(
         f"Unsupported native configuration '{comp_id}' ({os.path.basename(file_path)}): "
-        f"Step 1 native adapter supports 'logging.xml' and 'internal-options.conf' only."
+        f"supported native components are {sorted(SUPPORTED_NATIVE_COMPONENTS)}."
     )
 
 
@@ -496,8 +1077,19 @@ def compile_catalog_plan(req: dict) -> dict:
     final_selected_ids: list[str] = []
     for uid in selected_ids:
         native_hit = resolve_native_source(catalog_dir, uid, host_ctx, group_override)
+        has_legacy_override = uid in compiled_catalog and bool(overrides.get(uid))
         if native_hit is not None:
             tier_name, file_path, fmt = native_hit
+            if has_legacy_override:
+                if tier_name == "common":
+                    # Preserve full backward compatibility for shared-ID legacy callers (e.g. agent-local-flags)
+                    # passing soc5_config_overrides when no explicit host/group/os native override exists.
+                    final_selected_ids.append(uid)
+                    continue
+                raise ValueError(
+                    f"Conflicting configuration for '{uid}': both native override "
+                    f"'{os.path.relpath(file_path, catalog_dir)}' and legacy soc5_config_overrides['{uid}'] are set."
+                )
             compiled_catalog[uid] = compile_native_unit(uid, file_path, fmt, host_ctx)
             resolved_sources[uid] = {
                 "tier": tier_name,

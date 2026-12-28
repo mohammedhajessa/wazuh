@@ -1,0 +1,6 @@
+<labels>
+  <!-- Opt-in local static agent labels.
+       Add <label key="env">staging</label> (optional hidden="yes|no") in
+       configurations/<os>/labels.xml, configurations/groups/<group>/labels.xml,
+       or configurations/hosts/<host>/labels.xml. -->
+</labels>

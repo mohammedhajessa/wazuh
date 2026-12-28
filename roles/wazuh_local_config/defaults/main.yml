@@ -16,7 +16,7 @@ wazuh_local_config_policy_file: ""
 
 # Selection & inventory override interface (forwarded cleanly to soc5_config_engine)
 # - soc5_config_select: explicit list of unit IDs (highest priority; overrides additive layers & defaults)
-# - soc5_config_remove: explicit removal list for permitted opt-in components (e.g. ["logging"])
+# - soc5_config_remove: explicit removal list for permitted opt-in components (e.g. ["logging", "labels", "agent-local-flags"])
 # - soc5_config_select_extra: additional opt-in unit IDs to enable
 # - soc5_config_exclude: unit IDs to exclude
 # - soc5_config_group_override: optional explicit group directory under configurations/groups/<name>/
