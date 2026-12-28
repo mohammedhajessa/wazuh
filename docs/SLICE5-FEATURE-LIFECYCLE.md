@@ -4,9 +4,10 @@
 
 Slice 5 manages **strictly endpoint-side feature prerequisites and custom scripts** that **cannot** be managed safely through Wazuh Manager centralized configuration (`agent.conf`).
 
-- **Slice 5A (Implemented on `feat/feature-lifecycle-core`):** Shared endpoint primitives, central policy exception registry, shared provenance/refcount state store, generic feature & script lifecycle orchestrator, pre-disable central guards, strictly read-only 4-tier validation, and `playbooks/features.yml`.
-- **Slices 5B & 5C (Not yet implemented):** Individual production feature manifests (Docker Listener prerequisites, FIM Audit/eBPF Who-data prerequisites, local SCA policies, custom Active Response binaries, local Command Monitoring, local Sockets, custom resource monitoring scripts).
-- **Slice 6 (Not yet implemented):** External security tools (`tools/*/manifest.yml` — e.g., Auditd rule suites, YARA, ClamAV) reusing the exact Slice 5A shared primitives.
+- **Slice 5A (Accepted & Merged into `main`):** Shared endpoint primitives, central policy exception registry, shared provenance/refcount state store, generic feature & script lifecycle orchestrator, pre-disable central guards, strictly read-only 4-tier validation, and `playbooks/features.yml`.
+- **Slice 5B (Next):** FIM eBPF Who-data readiness, FIM Audit Who-data prerequisites, and Docker Listener prerequisites reusing Slice 5A primitives with live offline Nexus verification.
+- **Slice 5C (Planned):** Local SCA policies, custom Active Response binaries, local Command Monitoring, local Sockets, and independent custom resource monitoring scripts.
+- **Slice 6 (Planned):** External security tools (`tools/*/manifest.yml` — Auditd rule suites, YARA, ClamAV, and **Rustinel**, preserving official Wazuh 5.0.0 Sigma and CTI/IOC detection without duplicating Wazuh Manager/Indexer detection pipelines) reusing the exact Slice 5A shared primitives.
 
 ---
 
@@ -18,7 +19,7 @@ Slice 5 manages **strictly endpoint-side feature prerequisites and custom script
 | **Central Policy & Exception Registry** | `configurations/policy/{wazuh-5.0-guardrails.yml,approved-exceptions.yml}` | Authoritative ownership guardrails + centrally approved, caller-bound, selector-pinned exception registry (`api_version: soc5.policy_registry/v1`). Manifests **cannot** self-grant exceptions or weaken permanent security locks. |
 | **Local Features Catalog** | `features/*/manifest.yml` | Independent declarative Wazuh 5.0.0 feature manifests (`api_version: soc5.feature/v1`). |
 | **Custom Scripts Catalog** | `custom_scripts/*/manifest.yml` | Independent operational scripts & cgroup-bounded systemd timers (`api_version: soc5.script/v1`) that complement — and never duplicate — native Wazuh Syscollector. |
-| **External Tools Catalog** *(Reserved for Slice 6)* | `tools/*/manifest.yml` | Independent external tool manifests (`api_version: soc5.tool/v1`). |
+| **External Tools Catalog** *(Reserved for Slice 6)* | `tools/*/manifest.yml` | Independent external tool manifests (`api_version: soc5.tool/v1` — Auditd rule suites, YARA, ClamAV, Rustinel). |
 | **Shared State & Provenance Store** | `lib/soc5_state_store.py` → `/var/lib/soc5/state.json` | Atomic, `flock`-locked `0600` registry (`api_version: soc5.state/v1`) recording immutable `pre_existing` vs `soc5_created` provenance, `pre_existing_state`, and multi-owner reference counts (`owners`, `active_owners`). |
 | **Shared Package Primitive** | `roles/soc5_pkg_manager/` | Offline Nexus APT only (never touches APT sources or `wazuh-agent`), OS maps (`common`/`ubuntu24`/`ubuntu26`/`debian13`), strictly separated `install` (`state: present`), explicit `package_update`, provenance+refcount-gated `remove`, `verify`, and honest rollback reporting. |
 | **Shared Artifact Primitive** | `roles/soc5_artifact_manager/` | Canonical path & symlink rejection, mandatory SHA-256 verification before atomic placement, `0700` backup manifests, `deploy`/`update`/`repair`/`remove`/`verify`/verified `rollback`. |
@@ -50,10 +51,23 @@ Slice 5 manages **strictly endpoint-side feature prerequisites and custom script
 
 ---
 
-## 4. Verification Status & Future Live Lab Gates
+## 4. Slice 5A Acceptance Results & Remaining Limitations
+
+- **Accepted Slice 5A commit:** `c15efd5` on `feat/feature-lifecycle-core`, merged into `main`.
+- **Fleet verification summary:**
+  - All **11** verification commands passed on `fleet`.
+  - Python unit tests: **48/48 passed**.
+  - All Slices 1–5A regression and Ansible integration suites passed.
+  - All three live endpoints (Ubuntu 24.04, Ubuntu 26.04, Debian 13.8) passed all five Wazuh validation layers (**55 checks passed, 6 disabled, 2 not applicable, 0 failed, 0 unavailable**).
+  - Zero stale transaction leases across all endpoints.
+- **Explicit Slice 5A remaining limitations (addressed starting in Slice 5B):**
+  - `tests/integration/test_features.yml` exercised **mocked package and systemd backends** (`mock_pkg_db_file`, `mock_systemd_state_file`), not live offline Nexus APT operations or live `systemctl` state transitions.
+  - The live `playbooks/features.yml` check on `fleet` ran **empty-selection (`select: []`) read-only validation**; live non-empty feature lifecycle operations (`install`, `enable`, `validate`, `disable`, `remove`, `package_update`) and real offline Nexus package checks are verified in **Slice 5B**.
+  - `inventory/hosts.yml` in Git retains the minimal starter entry (`lab-ubuntu26-01`); local fleet additions (`lab-ubuntu24-01`, `lab-debian13-01`) remain operator-managed unless explicitly committed.
 
 | Area | Verification Scope | Status |
 | :--- | :--- | :--- |
-| **Slice 5A Shared Primitives & Central Policy Exception Registry** | Dev-VM unit (`tests/test_shared_primitives.py`) + real Ansible integration (`tests/integration/test_features.yml`) | **Automated verified** *(ready for lab verification on `feat/feature-lifecycle-core`)* |
-| **Slice 5A Generic Feature/Script Orchestrator, Central Guards, 4-Tier Validation, Honest Rollback** | Dev-VM unit (`tests/test_feature_manager.py`) + real Ansible integration (`tests/integration/test_features.yml`) | **Automated verified** *(ready for lab verification on `feat/feature-lifecycle-core`)* |
-| **Live Nexus Offline Package Availability, `python3-docker`/`urllib3` 2.x, WPK Custom Artifact Retention, FIM eBPF `(6048)` Kernel/BTF Check** | Live lab (Ubuntu 24.04, Ubuntu 26.04, Debian 13.8) | **Scheduled for Slices 5B/5C lab acceptance** |
+| **Slice 5A Shared Primitives & Central Policy Exception Registry** | Fleet + dev-VM unit (`tests/test_shared_primitives.py`) + Ansible integration (`tests/integration/test_features.yml`, mocked pkg/systemd backends) | **Accepted (`c15efd5`, merged)** |
+| **Slice 5A Generic Feature/Script Orchestrator, Central Guards, 4-Tier Validation, Honest Rollback** | Fleet + dev-VM unit (`tests/test_feature_manager.py`) + Ansible integration (`tests/integration/test_features.yml`) + live empty-selection `playbooks/features.yml` | **Accepted (`c15efd5`, merged)** |
+| **Live non-empty feature lifecycle, real offline Nexus APT (`auditd`, `python3-docker`/`urllib3` 2.x), live `systemctl`, FIM eBPF `(6048)` across all 3 OSs** | Live lab (Ubuntu 24.04, Ubuntu 26.04, Debian 13.8) | **Scheduled for Slice 5B lab acceptance** *(Ubuntu 26.04 already reports a successful FIM eBPF Who-data healthcheck)* |
+| **WPK custom artifact retention (local SCA policies / Active Response scripts)** | Live lab WPK upgrade test | **Scheduled for Slice 5C lab acceptance** |
