@@ -1,0 +1,27 @@
+---
+# SOC5 Generic Verified Rollback Task (reusable across any domain using soc5_config_engine)
+#
+# Restores all files and metadata from `soc5_config_engine_rollback_backup_dir` under the
+# exclusive per-endpoint lock and verifies post-restore SHA-256 checksums and permissions.
+
+- name: ConfigEngine Rollback | Execute atomic restore and checksum/metadata verification
+  ansible.builtin.script:
+    cmd: >-
+      config_engine.py
+      --rollback "{{ soc5_config_engine_rollback_backup_dir }}"
+      {% if (soc5_config_engine_lock_file | default('') | trim) | length > 0 %}
+      --lock-file "{{ soc5_config_engine_lock_file }}"
+      {% endif %}
+    executable: "{{ ansible_facts['python']['executable'] }}"
+  become: "{{ soc5_config_engine_become | default(true) | bool }}"
+  failed_when: false
+  register: _soc5_engine_rb_raw
+
+- name: ConfigEngine Rollback | Parse verified rollback result
+  ansible.builtin.set_fact:
+    soc5_config_engine_rollback_result: >-
+      {{
+        (_soc5_engine_rb_raw.stdout | from_json)
+        if ((_soc5_engine_rb_raw.stdout | default('') | trim) | length > 0)
+        else {'ok': false, 'files_verified': false, 'verification_errors': [_soc5_engine_rb_raw.stderr | default('rollback script produced no output')]}
+      }}

@@ -161,12 +161,41 @@ def main() -> int:
         sys.exit(0)
         """
     )
+    modulesd_script = textwrap.dedent(
+        """\
+        #!/usr/bin/env python3
+        import os, re, sys, xml.etree.ElementTree as ET
+        args = sys.argv[1:]
+        if "-c" in args:
+            sys.stderr.write("wazuh-modulesd: invalid option -- 'c'\\n")
+            sys.exit(1)
+        if "-t" in args:
+            cfg = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "etc", "ossec.conf")
+            with open(cfg, "r", encoding="utf-8") as fh:
+                raw = fh.read()
+            cleaned = re.sub(r"<!--.*?-->", "", raw, flags=re.S).strip()
+            try:
+                root = ET.fromstring("<root>" + cleaned + "</root>")
+            except Exception as exc:
+                sys.stderr.write(f"XML syntax error: {exc}\\n")
+                sys.exit(1)
+            for au in root.iter("agent-upgrade"):
+                en = au.find("enabled")
+                if en is not None and (en.text or "").strip() not in ("yes", "no"):
+                    sys.stderr.write("Invalid content for tag 'enabled' at module 'agent-upgrade'.\\n")
+                    sys.exit(1)
+            sys.exit(0)
+        sys.exit(0)
+        """
+    )
     for d in DAEMONS:
         if d == "wazuh-control":
             write_exec(
                 os.path.join(base, "bin", d),
                 '#!/bin/sh\nfor x in wazuh-agentd wazuh-execd wazuh-logcollector wazuh-modulesd wazuh-syscheckd; do echo "$x is running..."; done\n',
             )
+        elif d == "wazuh-modulesd":
+            write_exec(os.path.join(base, "bin", d), modulesd_script)
         else:
             write_exec(os.path.join(base, "bin", d), daemon_script)
 

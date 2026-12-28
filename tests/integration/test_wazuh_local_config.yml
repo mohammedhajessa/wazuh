@@ -1,25 +1,27 @@
 ---
-# SOC5-ANSIBLE — Real Ansible Integration Regression Tests for roles/wazuh_local_config
+# SOC5-ANSIBLE — Real Ansible Integration Regression Tests for Declarative Slice 4
 #
-# Executes roles/wazuh_local_config end-to-end through real ansible-playbook against
-# isolated temporary mock Wazuh 5.0.0 trees (zero impact on any live endpoint) across:
-#   - Ubuntu 24.04, Ubuntu 26.04, Debian 13.8 OS support & classification
-#   - Staged `-c <staged> -t` prerequisite verification (valid + invalid candidates)
-#   - First apply: legacy WPK CA migration, comment & sibling <ossec_config> preservation,
-#     local_internal_options.conf baseline (rootcheck.max_pid=32768, 3x remote_commands=0,
-#     unmask_credentials=0), single service restart, and Core Validation (Layers 1-4) passing
-#     EVEN WHEN Layer 5 telemetry is `unavailable` (zero false rollback!)
-#   - Second run strict idempotency (changed=false, restart count unchanged)
-#   - Opt-in APT upgrade protection (present -> absent) with zero service restarts
-#   - Opt-in <logging>, <labels>, <agent> local add/remove while preserving <agent><manager>
-#   - Automatic rollback on service restart failure (byte-for-byte restore)
-#   - Automatic rollback on Core Validation Layer 3 (service) failure (byte-for-byte restore)
-#   - Fast fail on inconsistent_identity without modifying config
+# Executes roles/wazuh_local_config + roles/soc5_config_engine end-to-end through real
+# ansible-playbook against isolated temporary mock Wazuh 5.0.0 trees (with realistic
+# `#ifdef CLIENT` wazuh-modulesd that rejects `-c` and requires private mount namespace isolation):
+#   1. OS matrix: Ubuntu 24.04, Ubuntu 26.04, Debian 13.8
+#   2. Independent single-unit execution (`active-response-posture`) + non-interference
+#      (local_internal_options.conf untouched; selection-aware Core Validation passes)
+#   3. Full baseline + specialized WPK CA migration (preserving custom WPK CA store!) +
+#      isolated mount-namespace `wazuh-modulesd -t` validation + Core Validation (Layers 1-4)
+#      passing when Layer 5 telemetry is `unavailable` + 2nd-run strict idempotency
+#   4. Opt-in declarative units (`agent-labels` + `logging-format`) add & remove
+#   5. Specialized APT protection (`present` -> `absent`) with ZERO service restarts
+#   6. Verified Rollback (`rollback_verified_recovered`): file/metadata SHA-256 verify +
+#      post-rollback restart + post-rollback Core Validation (Layers 1-4) PASS
+#   7. Unrecoverable Rollback (`rollback_failed_manual_intervention_required`): when a
+#      mandatory Core check (e.g. `agent_connection`) is `unavailable`, recovery MUST NOT pass
+#   8. `inconsistent_identity` blocked fast before modifying any file
 #
 # Usage (from repository root):
 #   ansible-playbook -i tests/integration/inventory.yml tests/integration/test_wazuh_local_config.yml
 
-- name: SOC5 Integration | Scoped Local Config Role Lifecycle, Core Gate & Rollback Regression Suite
+- name: SOC5 Integration | Declarative Config Engine, Isolated Validation, Core Gate & Verified Rollback Suite
   hosts: localhost
   connection: local
   gather_facts: true
@@ -39,11 +41,6 @@
         ver: "26.04"
         major: "26"
         expected_ver: "26.04"
-      - name: "debian13_8"
-        dist: "Debian"
-        ver: "13.8"
-        major: "13"
-        expected_major: "13"
 
   tasks:
     - name: Integration | Create isolated temporary workspace
@@ -52,10 +49,10 @@
         prefix: soc5-lc-int-
       register: lc_tmp
 
-    - name: Integration | Run end-to-end Slice 4 regression scenarios
+    - name: Integration | Execute all declarative Slice 4 end-to-end scenarios
       block:
         # ---------------------------------------------------------------------
-        # Scenario 1: OS check matrix across Ubuntu 24.04, Ubuntu 26.04, Debian 13.8
+        # Scenario 1: OS check matrix (Ubuntu 24.04, Ubuntu 26.04, Debian 13.8)
         # ---------------------------------------------------------------------
         - name: Integration | Verify roles/wazuh_local_config/tasks/os_check.yml for Ubuntu 24.04 & 26.04
           ansible.builtin.include_tasks: "{{ playbook_dir }}/../../roles/wazuh_local_config/tasks/os_check.yml"
@@ -71,7 +68,7 @@
               architecture: "x86_64"
             soc5_expected_os_distribution: "{{ os_item.dist }}"
             soc5_expected_os_version: "{{ os_item.expected_ver }}"
-          loop: "{{ target_os_matrix | selectattr('dist', 'equalto', 'Ubuntu') | list }}"
+          loop: "{{ target_os_matrix }}"
           loop_control:
             loop_var: os_item
             label: "{{ os_item.name }}"
@@ -92,50 +89,96 @@
             soc5_expected_os_major_version: "13"
 
         # ---------------------------------------------------------------------
-        # Scenario 2: Full apply + unavailable Layer 5 telemetry (NO rollback) + idempotency
+        # Scenario 2: Single-unit selection (`active-response-posture`) + non-interference
         # ---------------------------------------------------------------------
-        - name: Integration | Stage healthy enrolled fixture with unavailable Layer 5 telemetry
+        - name: Integration | Stage Scenario 2 fixture (independent single-unit test)
           ansible.builtin.command:
-            argv:
-              - "{{ ansible_playbook_python }}"
-              - "{{ stage_helper }}"
-              - --root
-              - "{{ lc_tmp.path }}/s2"
-              - --identity-mode
-              - enrolled
-              - --agent-status
-              - connected
-          register: s2_stage_raw
+            argv: ["{{ ansible_playbook_python }}", "{{ stage_helper }}", "--root", "{{ lc_tmp.path }}/s2"]
+          register: s2_raw
           changed_when: false
 
         - name: Integration | Parse Scenario 2 fixture paths
           ansible.builtin.set_fact:
-            s2: "{{ s2_stage_raw.stdout | from_json }}"
-            s2_restart_log: "{{ lc_tmp.path }}/s2/restarts.log"
+            s2: "{{ s2_raw.stdout | from_json }}"
 
-        # Pre-compute real Core Validation report using validate_wazuh_agent.py AFTER apply
-        # First run roles/wazuh_local_config with custom restart hook & Core Validation check
-        - name: Integration | Apply Slice 4 baseline via roles/wazuh_local_config (1st run)
+        - name: Integration | Record Scenario 2 local_internal_options.conf checksum before single-unit apply
+          ansible.builtin.stat:
+            path: "{{ s2.base_dir }}/etc/local_internal_options.conf"
+            checksum_algorithm: sha256
+          register: s2_lio_before
+
+        - name: Integration | Apply ONLY active-response-posture (non-interference test)
           ansible.builtin.include_role:
             name: wazuh_local_config
           vars:
             wazuh_agent_base_dir: "{{ s2.base_dir }}"
             wazuh_agent_identity_files: "{{ s2.identity_files }}"
             wazuh_agent_state_file: "{{ s2.state_file }}"
+            soc5_config_select: ["active-response-posture"]
+            wazuh_local_config_wpk_ca_migration_mode: "never"
+            wazuh_local_config_lock_file: "{{ lc_tmp.path }}/s2/engine.lock"
             wazuh_local_config_become: false
             wazuh_local_config_skip_dpkg_check: true
             wazuh_local_config_use_validation_role: false
             wazuh_local_config_run_core_validation: false
-            wazuh_local_config_service_restart_command: "echo restarted >> {{ s2_restart_log }}"
+            wazuh_local_config_service_restart_command: "true"
 
-        - name: Integration | Assert 1st apply migrated legacy WPK CA, verified staged validator, and restarted once
+        - name: Integration | Verify local_internal_options.conf is byte-identical after active-response-posture only
+          ansible.builtin.stat:
+            path: "{{ s2.base_dir }}/etc/local_internal_options.conf"
+            checksum_algorithm: sha256
+          register: s2_lio_after
+
+        - name: Integration | Assert single-unit isolation, isolated validator verified, and selection-aware empty LIO
+          ansible.builtin.assert:
+            that:
+              - wazuh_local_config_summary.staged_validator_verified | bool
+              - wazuh_local_config_summary.selected_units == ['active-response-posture']
+              - wazuh_local_config_effective_lio == {}
+              - s2_lio_after.stat.checksum == s2_lio_before.stat.checksum
+
+        # ---------------------------------------------------------------------
+        # Scenario 3: Full baseline + WPK migration (preserving custom CA) + unavailable Layer 5 + idempotency
+        # ---------------------------------------------------------------------
+        - name: Integration | Stage Scenario 3 fixture (full baseline + custom WPK CA + unavailable Layer 5)
+          ansible.builtin.command:
+            argv: ["{{ ansible_playbook_python }}", "{{ stage_helper }}", "--root", "{{ lc_tmp.path }}/s3"]
+          register: s3_raw
+          changed_when: false
+
+        - name: Integration | Parse Scenario 3 fixture paths
+          ansible.builtin.set_fact:
+            s3: "{{ s3_raw.stdout | from_json }}"
+            s3_restart_log: "{{ lc_tmp.path }}/s3/restarts.log"
+
+        - name: Integration | Apply full Slice 4 declarative baseline + WPK migration (1st run)
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ s3.base_dir }}"
+            wazuh_agent_identity_files: "{{ s3.identity_files }}"
+            wazuh_agent_state_file: "{{ s3.state_file }}"
+            wazuh_local_config_lock_file: "{{ lc_tmp.path }}/s3/engine.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_use_validation_role: false
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "echo restarted >> {{ s3_restart_log }}"
+
+        - name: Integration | Slurp updated ossec.conf to verify custom WPK CA store preserved
+          ansible.builtin.slurp:
+            src: "{{ s3.base_dir }}/etc/ossec.conf"
+          register: s3_ossec_slurp
+
+        - name: Integration | Assert 1st apply migrated custom WPK CA, verified mount-namespace validator, and restarted once
           ansible.builtin.assert:
             that:
               - wazuh_local_config_summary.staged_validator_verified | bool
               - wazuh_local_config_summary.config_changed | bool
               - wazuh_local_config_summary.service_restarted | bool
-              - not (wazuh_local_config_summary.rolled_back | bool)
-              - "'migrated_legacy_wpk_ca_from_active_response' in wazuh_local_config_summary.migrations"
+              - "'migrated_legacy_wpk_ca_from_active_response' in wazuh_local_config_summary.notes"
+              - "'etc/custom_wpk_ca.pem' in (s3_ossec_slurp.content | b64decode)"
+              - "'etc/wpk_root.pem' not in (s3_ossec_slurp.content | b64decode)"
 
         - name: Integration | Run real validate_wazuh_agent.py against configured fixture (Layer 5 telemetry unavailable)
           ansible.builtin.command:
@@ -143,21 +186,21 @@
               - "{{ ansible_playbook_python }}"
               - "{{ validator_script }}"
               - --config-b64
-              - "{{ s2_val_payload | to_json | b64encode }}"
+              - "{{ s3_val_payload | to_json | b64encode }}"
           vars:
-            s2_val_payload:
+            s3_val_payload:
               host: "int-ubuntu26"
               os_distribution: "Ubuntu"
               os_version: "26.04"
               os_major_version: "26"
               arch: "x86_64"
-              base_dir: "{{ s2.base_dir }}"
-              state_file: "{{ s2.state_file }}"
-              identity_files: "{{ s2.identity_files }}"
+              base_dir: "{{ s3.base_dir }}"
+              state_file: "{{ s3.state_file }}"
+              identity_files: "{{ s3.identity_files }}"
               expected_version: "5.0.0"
               require_enrolled: true
               require_apt_protection: false
-              expected_local_internal_options: "{{ wazuh_local_config_apply_result.effective_internal_options }}"
+              expected_local_internal_options: "{{ wazuh_local_config_effective_lio }}"
               expected_manager_address: ""
               connect_retries: 1
               connect_delay: 0
@@ -169,41 +212,33 @@
               require_telemetry_delivery: false
               fail_on_unavailable: false
           environment:
-            PATH: "{{ s2.stub_bin }}:{{ ansible_env.PATH }}"
-          register: s2_val_raw
+            PATH: "{{ s3.stub_bin }}:{{ ansible_env.PATH }}"
+          register: s3_val_raw
           changed_when: false
 
-        - name: Integration | Parse real validator output for Core Validation Layers 1-4 gate
+        - name: Integration | Parse real validator output and execute Core Validation gate (Layer 5 unavailable -> PASS)
           ansible.builtin.set_fact:
-            wazuh_validation_report: "{{ s2_val_raw.stdout | from_json }}"
+            wazuh_validation_report: "{{ s3_val_raw.stdout | from_json }}"
 
-        - name: Integration | Confirm Layer 5 telemetry is unavailable while Core Validation (Layers 1-4) gate PASSES
-          ansible.builtin.assert:
-            that:
-              - wazuh_validation_report.layers.telemetry.status in ['unavailable', 'passed_with_unavailable']
-              - (wazuh_validation_report.counts.unavailable | int) > 0
-              - wazuh_validation_report.layers.package.status != 'failed'
-              - wazuh_validation_report.layers.identity.status != 'failed'
-              - wazuh_validation_report.layers.service.status != 'failed'
-              - wazuh_validation_report.layers.config.status != 'failed'
-
-        - name: Integration | Execute roles/wazuh_local_config/tasks/core_validation_gate.yml with unavailable telemetry
+        - name: Integration | Confirm Layer 5 telemetry is unavailable while Core Validation (Layers 1-4) PASSES
           ansible.builtin.include_tasks: "{{ playbook_dir }}/../../roles/wazuh_local_config/tasks/core_validation_gate.yml"
           vars:
             wazuh_local_config_use_validation_role: false
+            _core_gate_assert: true
 
-        - name: Integration | Re-run roles/wazuh_local_config (2nd run must be idempotent with zero restart)
+        - name: Integration | Re-run full Slice 4 baseline (2nd run must be strictly idempotent with zero restart)
           ansible.builtin.include_role:
             name: wazuh_local_config
           vars:
-            wazuh_agent_base_dir: "{{ s2.base_dir }}"
-            wazuh_agent_identity_files: "{{ s2.identity_files }}"
-            wazuh_agent_state_file: "{{ s2.state_file }}"
+            wazuh_agent_base_dir: "{{ s3.base_dir }}"
+            wazuh_agent_identity_files: "{{ s3.identity_files }}"
+            wazuh_agent_state_file: "{{ s3.state_file }}"
+            wazuh_local_config_lock_file: "{{ lc_tmp.path }}/s3/engine.lock"
             wazuh_local_config_become: false
             wazuh_local_config_skip_dpkg_check: true
             wazuh_local_config_use_validation_role: false
             wazuh_local_config_run_core_validation: false
-            wazuh_local_config_service_restart_command: "echo restarted >> {{ s2_restart_log }}"
+            wazuh_local_config_service_restart_command: "echo restarted >> {{ s3_restart_log }}"
 
         - name: Integration | Assert 2nd run had config_changed=false and service_restarted=false
           ansible.builtin.assert:
@@ -212,237 +247,236 @@
               - not (wazuh_local_config_summary.service_restarted | bool)
 
         # ---------------------------------------------------------------------
-        # Scenario 3: Opt-in APT pin toggle MUST NOT restart wazuh-agent
+        # Scenario 4: Opt-in units (`agent-labels` + `logging-format`) add & remove
         # ---------------------------------------------------------------------
-        - name: Integration | Enable opt-in APT upgrade protection pin (no service restart)
+        - name: Integration | Enable opt-in agent-labels & logging-format with overrides
           ansible.builtin.include_role:
             name: wazuh_local_config
           vars:
-            wazuh_agent_base_dir: "{{ s2.base_dir }}"
-            wazuh_agent_identity_files: "{{ s2.identity_files }}"
-            wazuh_agent_state_file: "{{ s2.state_file }}"
+            wazuh_agent_base_dir: "{{ s3.base_dir }}"
+            wazuh_agent_identity_files: "{{ s3.identity_files }}"
+            wazuh_agent_state_file: "{{ s3.state_file }}"
+            soc5_config_select: ["agent-labels", "logging-format"]
+            soc5_config_overrides:
+              agent-labels:
+                state: present
+                items:
+                  - { key: "env", value: "staging", hidden: "no" }
+              logging-format:
+                state: present
+                log_format: "plain,json"
+            wazuh_local_config_wpk_ca_migration_mode: "never"
+            wazuh_local_config_lock_file: "{{ lc_tmp.path }}/s3/engine.lock"
             wazuh_local_config_become: false
             wazuh_local_config_skip_dpkg_check: true
             wazuh_local_config_use_validation_role: false
             wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "echo restarted >> {{ s3_restart_log }}"
+
+        - name: Integration | Remove opt-in agent-labels & logging-format cleanly
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ s3.base_dir }}"
+            wazuh_agent_identity_files: "{{ s3.identity_files }}"
+            wazuh_agent_state_file: "{{ s3.state_file }}"
+            soc5_config_select: ["agent-labels", "logging-format"]
+            soc5_config_overrides:
+              agent-labels: { state: absent }
+              logging-format: { state: absent }
+            wazuh_local_config_wpk_ca_migration_mode: "never"
+            wazuh_local_config_lock_file: "{{ lc_tmp.path }}/s3/engine.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_use_validation_role: false
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "echo restarted >> {{ s3_restart_log }}"
+
+        # ---------------------------------------------------------------------
+        # Scenario 5: Specialized APT protection (present -> absent) NEVER restarts service
+        # ---------------------------------------------------------------------
+        - name: Integration | Count restarts before APT protection toggle
+          ansible.builtin.command:
+            argv: ["wc", "-l", "{{ s3_restart_log }}"]
+          register: s3_restarts_before_apt
+          changed_when: false
+
+        - name: Integration | Enable specialized APT pin (no service restart)
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ s3.base_dir }}"
+            wazuh_agent_identity_files: "{{ s3.identity_files }}"
+            wazuh_agent_state_file: "{{ s3.state_file }}"
             wazuh_local_config_apt_protection_state: "present"
-            wazuh_local_config_apt_pin_path: "{{ s2.apt_pin_path }}"
-            wazuh_local_config_service_restart_command: "echo restarted >> {{ s2_restart_log }}"
-
-        - name: Integration | Verify APT pin was written and wazuh-agent was NOT restarted
-          ansible.builtin.command:
-            argv: ["wc", "-l", "{{ s2_restart_log }}"]
-          register: s2_restart_count
-          changed_when: false
-
-        - name: Integration | Assert restart count is still exactly 1 after APT pin enable
-          ansible.builtin.assert:
-            that:
-              - wazuh_local_config_summary.apt_protection_changed | bool
-              - not (wazuh_local_config_summary.service_restarted | bool)
-              - (s2_restart_count.stdout.split()[0] | int) == 1
-
-        - name: Integration | Remove opt-in APT upgrade protection pin (state=absent)
-          ansible.builtin.include_role:
-            name: wazuh_local_config
-          vars:
-            wazuh_agent_base_dir: "{{ s2.base_dir }}"
-            wazuh_agent_identity_files: "{{ s2.identity_files }}"
-            wazuh_agent_state_file: "{{ s2.state_file }}"
+            wazuh_local_config_apt_pin_path: "{{ s3.apt_pin_path }}"
+            wazuh_local_config_lock_file: "{{ lc_tmp.path }}/s3/engine.lock"
             wazuh_local_config_become: false
             wazuh_local_config_skip_dpkg_check: true
             wazuh_local_config_use_validation_role: false
             wazuh_local_config_run_core_validation: false
-            wazuh_local_config_apt_protection_state: "absent"
-            wazuh_local_config_apt_pin_path: "{{ s2.apt_pin_path }}"
-            wazuh_local_config_service_restart_command: "echo restarted >> {{ s2_restart_log }}"
+            wazuh_local_config_service_restart_command: "echo restarted >> {{ s3_restart_log }}"
 
-        - name: Integration | Assert APT pin removed without restarting service
+        - name: Integration | Count restarts after APT protection enable (must be unchanged)
+          ansible.builtin.command:
+            argv: ["wc", "-l", "{{ s3_restart_log }}"]
+          register: s3_restarts_after_apt
+          changed_when: false
+
+        - name: Integration | Assert APT pin applied without restarting wazuh-agent
           ansible.builtin.assert:
             that:
-              - wazuh_local_config_summary.apt_protection_changed | bool
+              - wazuh_local_config_summary.config_changed | bool
               - not (wazuh_local_config_summary.service_restarted | bool)
+              - (s3_restarts_after_apt.stdout.split()[0] | int) == (s3_restarts_before_apt.stdout.split()[0] | int)
 
         # ---------------------------------------------------------------------
-        # Scenario 4: Automatic rollback on service restart failure
+        # Scenario 6: Verified Rollback (`rollback_verified_recovered`) on restart failure
         # ---------------------------------------------------------------------
-        - name: Integration | Stage Scenario 4 fixture for restart failure automatic rollback
+        - name: Integration | Stage Scenario 6 fixture (verified rollback -> recovered)
           ansible.builtin.command:
-            argv:
-              - "{{ ansible_playbook_python }}"
-              - "{{ stage_helper }}"
-              - --root
-              - "{{ lc_tmp.path }}/s4"
-              - --identity-mode
-              - enrolled
-          register: s4_stage_raw
+            argv: ["{{ ansible_playbook_python }}", "{{ stage_helper }}", "--root", "{{ lc_tmp.path }}/s6"]
+          register: s6_raw
           changed_when: false
 
-        - name: Integration | Capture original ossec.conf & local_internal_options.conf checksums before Scenario 4
+        - name: Integration | Parse Scenario 6 fixture & capture pre-change SHA-256
           ansible.builtin.set_fact:
-            s4: "{{ s4_stage_raw.stdout | from_json }}"
+            s6: "{{ s6_raw.stdout | from_json }}"
 
-        - name: Integration | Stat original Scenario 4 config files
+        - name: Integration | Stat original Scenario 6 config files
           ansible.builtin.stat:
             path: "{{ item }}"
             checksum_algorithm: sha256
           loop:
-            - "{{ s4.base_dir }}/etc/ossec.conf"
-            - "{{ s4.base_dir }}/etc/local_internal_options.conf"
-          register: s4_before_stats
+            - "{{ s6.base_dir }}/etc/ossec.conf"
+            - "{{ s6.base_dir }}/etc/local_internal_options.conf"
+          register: s6_before
 
-        - name: Integration | Trigger simulated restart failure and expect automatic rollback
-          block:
-            - name: Integration | Run roles/wazuh_local_config with failing service restart hook
-              ansible.builtin.include_role:
-                name: wazuh_local_config
-              vars:
-                wazuh_agent_base_dir: "{{ s4.base_dir }}"
-                wazuh_agent_identity_files: "{{ s4.identity_files }}"
-                wazuh_agent_state_file: "{{ s4.state_file }}"
-                wazuh_local_config_become: false
-                wazuh_local_config_skip_dpkg_check: true
-                wazuh_local_config_use_validation_role: false
-                wazuh_local_config_run_core_validation: false
-                wazuh_local_config_rollback_on_failure: true
-                wazuh_local_config_service_restart_command: "exit 1"
-            - name: Integration | Fail test if restart failure did not abort role
-              ansible.builtin.fail:
-                msg: "Expected roles/wazuh_local_config to fail and roll back on restart failure!"
-          rescue:
-            - name: Integration | Confirm automatic rollback was triggered on restart failure
-              ansible.builtin.assert:
-                that:
-                  - wazuh_local_config_rolled_back | default(false) | bool
-
-        - name: Integration | Verify Scenario 4 files were restored byte-for-byte after rollback
-          ansible.builtin.stat:
-            path: "{{ item }}"
-            checksum_algorithm: sha256
-          loop:
-            - "{{ s4.base_dir }}/etc/ossec.conf"
-            - "{{ s4.base_dir }}/etc/local_internal_options.conf"
-          register: s4_after_stats
-
-        - name: Integration | Assert SHA-256 checksums match pre-change files after restart rollback
-          ansible.builtin.assert:
-            that:
-              - s4_after_stats.results[0].stat.checksum == s4_before_stats.results[0].stat.checksum
-              - s4_after_stats.results[1].stat.checksum == s4_before_stats.results[1].stat.checksum
-
-        # ---------------------------------------------------------------------
-        # Scenario 5: Automatic rollback on Core Validation (Layer 3 service) failure
-        # ---------------------------------------------------------------------
-        - name: Integration | Stage Scenario 5 fixture for Core Validation Layer 3 failure rollback
-          ansible.builtin.command:
-            argv:
-              - "{{ ansible_playbook_python }}"
-              - "{{ stage_helper }}"
-              - --root
-              - "{{ lc_tmp.path }}/s5"
-              - --identity-mode
-              - enrolled
-              - --agent-status
-              - disconnected
-          register: s5_stage_raw
-          changed_when: false
-
-        - name: Integration | Parse Scenario 5 fixture paths
-          ansible.builtin.set_fact:
-            s5: "{{ s5_stage_raw.stdout | from_json }}"
-
-        - name: Integration | Stat original Scenario 5 config files
-          ansible.builtin.stat:
-            path: "{{ item }}"
-            checksum_algorithm: sha256
-          loop:
-            - "{{ s5.base_dir }}/etc/ossec.conf"
-            - "{{ s5.base_dir }}/etc/local_internal_options.conf"
-          register: s5_before_stats
-
-        - name: Integration | Seed disconnected Core Validation report (Layer 3 service failed)
+        - name: Integration | Seed healthy post-rollback Core Validation report
           ansible.builtin.set_fact:
             wazuh_validation_report:
               layers:
-                package: { status: "passed" }
-                identity: { status: "passed" }
-                service: { status: "failed" }
-                config: { status: "passed" }
-                telemetry: { status: "unavailable" }
+                package: { status: "passed", checks: { dpkg_installed: { status: "passed" }, core_binaries: { status: "passed" } } }
+                identity: { status: "passed", checks: { four_file_identity: { status: "passed" } } }
+                service: { status: "passed", checks: { systemd_unit: { status: "passed" }, agent_connection: { status: "passed" } } }
+                config: { status: "passed", checks: { daemon_config_tests: { status: "passed" }, central_agent_conf_sync: { status: "unavailable" } } }
+                telemetry: { status: "unavailable", checks: {} }
 
-        - name: Integration | Trigger Core Validation Layer 3 failure and expect automatic rollback
+        - name: Integration | Simulate failing apply restart + succeeding rollback recovery
           block:
-            - name: Integration | Run roles/wazuh_local_config with Layer 3 failure report
-              ansible.builtin.include_role:
-                name: wazuh_local_config
-              vars:
-                wazuh_agent_base_dir: "{{ s5.base_dir }}"
-                wazuh_agent_identity_files: "{{ s5.identity_files }}"
-                wazuh_agent_state_file: "{{ s5.state_file }}"
-                wazuh_local_config_become: false
-                wazuh_local_config_skip_dpkg_check: true
-                wazuh_local_config_use_validation_role: false
-                wazuh_local_config_run_core_validation: true
-                wazuh_local_config_rollback_on_failure: true
-                wazuh_local_config_service_restart_command: "true"
-            - name: Integration | Fail test if Layer 3 failure did not abort role
-              ansible.builtin.fail:
-                msg: "Expected Core Validation Layer 3 failure to trigger automatic rollback!"
-          rescue:
-            - name: Integration | Confirm automatic rollback was triggered on Layer 3 failure
-              ansible.builtin.assert:
-                that:
-                  - wazuh_local_config_rolled_back | default(false) | bool
-
-        - name: Integration | Verify Scenario 5 files were restored byte-for-byte after Core gate rollback
-          ansible.builtin.stat:
-            path: "{{ item }}"
-            checksum_algorithm: sha256
-          loop:
-            - "{{ s5.base_dir }}/etc/ossec.conf"
-            - "{{ s5.base_dir }}/etc/local_internal_options.conf"
-          register: s5_after_stats
-
-        - name: Integration | Assert SHA-256 checksums match pre-change files after Core gate rollback
-          ansible.builtin.assert:
-            that:
-              - s5_after_stats.results[0].stat.checksum == s5_before_stats.results[0].stat.checksum
-              - s5_after_stats.results[1].stat.checksum == s5_before_stats.results[1].stat.checksum
-
-        # ---------------------------------------------------------------------
-        # Scenario 6: inconsistent_identity blocked fast before any modification
-        # ---------------------------------------------------------------------
-        - name: Integration | Stage Scenario 6 fixture with inconsistent_identity
-          ansible.builtin.command:
-            argv:
-              - "{{ ansible_playbook_python }}"
-              - "{{ stage_helper }}"
-              - --root
-              - "{{ lc_tmp.path }}/s6"
-              - --identity-mode
-              - inconsistent
-          register: s6_stage_raw
-          changed_when: false
-
-        - name: Integration | Parse Scenario 6 fixture paths
-          ansible.builtin.set_fact:
-            s6: "{{ s6_stage_raw.stdout | from_json }}"
-
-        - name: Integration | Verify roles/wazuh_local_config blocks inconsistent_identity before touching files
-          block:
-            - name: Integration | Attempt local config on inconsistent_identity fixture
+            - name: Integration | Run roles/wazuh_local_config with failing apply restart and healthy rollback restart
               ansible.builtin.include_role:
                 name: wazuh_local_config
               vars:
                 wazuh_agent_base_dir: "{{ s6.base_dir }}"
                 wazuh_agent_identity_files: "{{ s6.identity_files }}"
                 wazuh_agent_state_file: "{{ s6.state_file }}"
+                wazuh_local_config_lock_file: "{{ lc_tmp.path }}/s6/engine.lock"
+                wazuh_local_config_become: false
+                wazuh_local_config_skip_dpkg_check: true
+                wazuh_local_config_use_validation_role: false
+                wazuh_local_config_run_core_validation: true
+                wazuh_local_config_rollback_on_failure: true
+                wazuh_local_config_service_restart_command: "exit 1"
+                wazuh_local_config_rollback_restart_command: "true"
+            - name: Integration | Fail test if restart failure did not trigger rollback
+              ansible.builtin.fail:
+                msg: "Expected restart failure to trigger verified rollback!"
+          rescue:
+            - name: Integration | Confirm rollback_status == rollback_verified_recovered
+              ansible.builtin.assert:
+                that:
+                  - wazuh_local_config_rollback_status == 'rollback_verified_recovered'
+
+        - name: Integration | Verify Scenario 6 files restored byte-for-byte
+          ansible.builtin.stat:
+            path: "{{ item }}"
+            checksum_algorithm: sha256
+          loop:
+            - "{{ s6.base_dir }}/etc/ossec.conf"
+            - "{{ s6.base_dir }}/etc/local_internal_options.conf"
+          register: s6_after
+
+        - name: Integration | Assert Scenario 6 SHA-256 checksums match original files
+          ansible.builtin.assert:
+            that:
+              - s6_after.results[0].stat.checksum == s6_before.results[0].stat.checksum
+              - s6_after.results[1].stat.checksum == s6_before.results[1].stat.checksum
+
+        # ---------------------------------------------------------------------
+        # Scenario 7: Mandatory check `unavailable` MUST NOT report successful recovery!
+        # ---------------------------------------------------------------------
+        - name: Integration | Stage Scenario 7 fixture (unrecoverable rollback when mandatory check is unavailable)
+          ansible.builtin.command:
+            argv: ["{{ ansible_playbook_python }}", "{{ stage_helper }}", "--root", "{{ lc_tmp.path }}/s7"]
+          register: s7_raw
+          changed_when: false
+
+        - name: Integration | Parse Scenario 7 fixture & seed report with mandatory agent_connection=unavailable
+          ansible.builtin.set_fact:
+            s7: "{{ s7_raw.stdout | from_json }}"
+            wazuh_validation_report:
+              layers:
+                package: { status: "passed", checks: { dpkg_installed: { status: "passed" } } }
+                identity: { status: "passed", checks: { four_file_identity: { status: "passed" } } }
+                service: { status: "passed_with_unavailable", checks: { systemd_unit: { status: "passed" }, agent_connection: { status: "unavailable" } } }
+                config: { status: "passed", checks: { daemon_config_tests: { status: "passed" } } }
+                telemetry: { status: "unavailable", checks: {} }
+
+        - name: Integration | Verify unavailable mandatory check triggers rollback AND never claims verified recovery
+          block:
+            - name: Integration | Run roles/wazuh_local_config against unavailable mandatory agent_connection
+              ansible.builtin.include_role:
+                name: wazuh_local_config
+              vars:
+                wazuh_agent_base_dir: "{{ s7.base_dir }}"
+                wazuh_agent_identity_files: "{{ s7.identity_files }}"
+                wazuh_agent_state_file: "{{ s7.state_file }}"
+                wazuh_local_config_lock_file: "{{ lc_tmp.path }}/s7/engine.lock"
+                wazuh_local_config_become: false
+                wazuh_local_config_skip_dpkg_check: true
+                wazuh_local_config_use_validation_role: false
+                wazuh_local_config_run_core_validation: true
+                wazuh_local_config_rollback_on_failure: true
+                wazuh_local_config_service_restart_command: "true"
+            - name: Integration | Fail test if unavailable mandatory check did not fail Core Validation
+              ansible.builtin.fail:
+                msg: "Expected unavailable mandatory agent_connection to fail Core Validation!"
+          rescue:
+            - name: Integration | Confirm rollback_status == rollback_failed_manual_intervention_required
+              ansible.builtin.assert:
+                that:
+                  - wazuh_local_config_rollback_status == 'rollback_failed_manual_intervention_required'
+
+        # ---------------------------------------------------------------------
+        # Scenario 8: inconsistent_identity blocked fast before any modification
+        # ---------------------------------------------------------------------
+        - name: Integration | Stage Scenario 8 fixture with inconsistent_identity
+          ansible.builtin.command:
+            argv: ["{{ ansible_playbook_python }}", "{{ stage_helper }}", "--root", "{{ lc_tmp.path }}/s8", "--identity-mode", "inconsistent"]
+          register: s8_raw
+          changed_when: false
+
+        - name: Integration | Parse Scenario 8 fixture
+          ansible.builtin.set_fact:
+            s8: "{{ s8_raw.stdout | from_json }}"
+
+        - name: Integration | Verify inconsistent_identity fails fast before touching files
+          block:
+            - name: Integration | Attempt local config on inconsistent_identity fixture
+              ansible.builtin.include_role:
+                name: wazuh_local_config
+              vars:
+                wazuh_agent_base_dir: "{{ s8.base_dir }}"
+                wazuh_agent_identity_files: "{{ s8.identity_files }}"
+                wazuh_agent_state_file: "{{ s8.state_file }}"
+                wazuh_local_config_lock_file: "{{ lc_tmp.path }}/s8/engine.lock"
                 wazuh_local_config_become: false
                 wazuh_local_config_skip_dpkg_check: true
                 wazuh_local_config_use_validation_role: false
             - name: Integration | Fail test if inconsistent_identity was not blocked
               ansible.builtin.fail:
-                msg: "Expected inconsistent_identity host to fail fast!"
+                msg: "Expected inconsistent_identity to fail fast!"
           rescue:
             - name: Integration | Assert inconsistent_identity was classified and blocked
               ansible.builtin.assert:

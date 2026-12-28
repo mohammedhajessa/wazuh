@@ -1,27 +1,35 @@
 ---
-# SOC5-ANSIBLE — Wazuh 5.0.0 Scoped Local Configuration Playbook
+# SOC5-ANSIBLE — Wazuh 5.0.0 Declarative Local Configuration Playbook
 #
-# Composes independent roles cleanly with host/group targeting (`--limit`) and
+# Composes independent roles cleanly with host/group targeting (`--limit`),
+# configuration unit selection (`soc5_config_select` / `soc5_config_overrides`), and
 # optional batched deployment (`-e soc5_configure_serial=1` or `'20%'`):
 #   1. precheck            (--tags precheck)   Read-only OS, APT & 4-file identity safety check
-#   2. wazuh_local_config  (--tags configure)  Scoped ossec.conf & local_internal_options.conf
-#                                              + staged `-c <staged> -t` check + Core Layers 1-4 gate + rollback
+#   2. wazuh_local_config  (--tags configure)  Declarative `configurations/*.yml` via `soc5_config_engine`
+#                                              + fail-closed isolated staged validation + selection-aware
+#                                              Core Validation (Layers 1-4) + Verified Rollback
 #   3. wazuh_validation    (--tags validate)   Optional full 5-layer read-only validation report
 #
 # Usage examples:
-#   # Dry-run with unified diff on one endpoint (zero changes, runs staged -c <staged> -t):
+#   # Dry-run with unified diff & isolated staged validation (zero writes, zero restart):
 #   ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 --check --diff
 #
-#   # Apply approved local configuration baseline on a single endpoint:
+#   # Apply all enabled-by-default baseline configurations:
 #   ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01
 #
-#   # Batched rollout across a group (1 host at a time, halting batch on failure):
-#   ansible-playbook playbooks/configure.yml --limit staging -e soc5_configure_serial=1
+#   # Apply a SINGLE independent configuration unit (zero impact on unrelated settings):
+#   ansible-playbook playbooks/configure.yml --limit lab-debian13-01 \
+#     -e '{"soc5_config_select": ["active-response-posture"]}'
 #
-#   # Run ONLY the local configuration role independently (skips precheck & trailing full validate):
-#   ansible-playbook playbooks/configure.yml --limit lab-debian13-01 --tags configure
+#   # Apply multiple selected units with per-unit parameter overrides:
+#   ansible-playbook playbooks/configure.yml --limit staging -e soc5_configure_serial=1 \
+#     -e '{"soc5_config_select": ["active-response-posture", "agent-labels"], "soc5_config_overrides": {"agent-labels": {"state": "present", "items": [{"key": "env", "value": "staging"}]}}}'
+#
+#   # Opt-in APT upgrade protection pin ONLY (never restarts wazuh-agent):
+#   ansible-playbook playbooks/configure.yml --limit lab-ubuntu26-01 --tags configure \
+#     -e '{"soc5_config_select": [], "soc5_config_exclude": ["active-response-posture", "agent-upgrade-wpk", "local-internal-options-baseline"], "wazuh_local_config_wpk_ca_migration_mode": "never", "wazuh_local_config_apt_protection_state": "present"}'
 
-- name: SOC5 | Wazuh 5.0.0 Scoped Local Configuration Lifecycle
+- name: SOC5 | Wazuh 5.0.0 Declarative Local Configuration Lifecycle
   hosts: all
   gather_facts: true
   become: false
@@ -42,7 +50,7 @@
       vars:
         wazuh_validation_require_enrolled: "{{ (wazuh_local_config_identity_state | default('enrolled_complete')) == 'enrolled_complete' }}"
         wazuh_validation_require_apt_protection: "{{ (wazuh_local_config_apt_protection_state | default('unmanaged')) == 'present' }}"
-        wazuh_validation_expected_local_internal_options: "{{ wazuh_local_config_apply_result.effective_internal_options | default({}) }}"
+        wazuh_validation_expected_local_internal_options: "{{ wazuh_local_config_effective_lio | default({}) }}"
         wazuh_validation_fail_on_unavailable: false
       tags:
         - validate

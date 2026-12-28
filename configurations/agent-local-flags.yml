@@ -1,0 +1,157 @@
+---
+api_version: soc5.config/v1
+id: agent-local-flags
+description: >-
+  Opt-in local-only <agent> flags (config-profile, notify_time, auto_restart, stats_report, config_report).
+  Targets the primary <agent> block containing <manager> without ever modifying manager, ssl, enrollment, or batch.
+domain: wazuh_local_config
+enabled_by_default: false
+restart_required: true
+validation_profile: wazuh_agent_xml
+target:
+  path: "{{ wazuh_agent_base_dir }}/etc/ossec.conf"
+  format: xml
+  create_if_missing: false
+dependencies: []
+conflicts: []
+parameters:
+  config_profile: ""
+  remove_config_profile: false
+  notify_time: ""
+  remove_notify_time: false
+  auto_restart: ""
+  remove_auto_restart: false
+  stats_report_enabled: ""
+  stats_report_interval: ""
+  remove_stats_report: false
+  config_report_enabled: ""
+  config_report_interval: ""
+  remove_config_report: false
+operations:
+  - op: xml_set_text
+    when: "{{ (parameters.config_profile | string | trim | length > 0) and (not parameters.remove_config_profile) }}"
+    selector:
+      root: ossec_config
+      path: agent
+      has_child: manager
+      match_policy: first
+    child: config-profile
+    value: "{{ parameters.config_profile }}"
+
+  - op: xml_ensure_absent
+    when: "{{ parameters.remove_config_profile }}"
+    selector:
+      root: ossec_config
+      path: agent
+      has_child: manager
+      match_policy: first
+    children:
+      - config-profile
+
+  - op: xml_set_text
+    when: "{{ (parameters.notify_time | string | trim | length > 0) and (not parameters.remove_notify_time) }}"
+    selector:
+      root: ossec_config
+      path: agent
+      has_child: manager
+      match_policy: first
+    child: notify_time
+    value: "{{ parameters.notify_time }}"
+    value_type: positive_int
+
+  - op: xml_ensure_absent
+    when: "{{ parameters.remove_notify_time }}"
+    selector:
+      root: ossec_config
+      path: agent
+      has_child: manager
+      match_policy: first
+    children:
+      - notify_time
+
+  - op: xml_set_text
+    when: "{{ (parameters.auto_restart | string | trim | length > 0) and (not parameters.remove_auto_restart) }}"
+    selector:
+      root: ossec_config
+      path: agent
+      has_child: manager
+      match_policy: first
+    child: auto_restart
+    value: "{{ parameters.auto_restart }}"
+    value_type: yes_no
+
+  - op: xml_ensure_absent
+    when: "{{ parameters.remove_auto_restart }}"
+    selector:
+      root: ossec_config
+      path: agent
+      has_child: manager
+      match_policy: first
+    children:
+      - auto_restart
+
+  - op: xml_set_text
+    when: "{{ (parameters.stats_report_enabled | string | trim | length > 0) and (not parameters.remove_stats_report) }}"
+    selector:
+      root: ossec_config
+      path: agent/stats_report
+      parent_has_child: manager
+      match_policy: last
+      create_in: parent
+    child: enabled
+    value: "{{ parameters.stats_report_enabled }}"
+    value_type: yes_no
+
+  - op: xml_set_text
+    when: "{{ (parameters.stats_report_interval | string | trim | length > 0) and (not parameters.remove_stats_report) }}"
+    selector:
+      root: ossec_config
+      path: agent/stats_report
+      parent_has_child: manager
+      match_policy: last
+      create_in: parent
+    child: interval
+    value: "{{ parameters.stats_report_interval }}"
+
+  - op: xml_ensure_absent
+    when: "{{ parameters.remove_stats_report }}"
+    selector:
+      root: ossec_config
+      path: agent
+      has_child: manager
+      match_policy: first
+    children:
+      - stats_report
+
+  - op: xml_set_text
+    when: "{{ (parameters.config_report_enabled | string | trim | length > 0) and (not parameters.remove_config_report) }}"
+    selector:
+      root: ossec_config
+      path: agent/config_report
+      parent_has_child: manager
+      match_policy: last
+      create_in: parent
+    child: enabled
+    value: "{{ parameters.config_report_enabled }}"
+    value_type: yes_no
+
+  - op: xml_set_text
+    when: "{{ (parameters.config_report_interval | string | trim | length > 0) and (not parameters.remove_config_report) }}"
+    selector:
+      root: ossec_config
+      path: agent/config_report
+      parent_has_child: manager
+      match_policy: last
+      create_in: parent
+    child: interval
+    value: "{{ parameters.config_report_interval }}"
+
+  - op: xml_ensure_absent
+    when: "{{ parameters.remove_config_report }}"
+    selector:
+      root: ossec_config
+      path: agent
+      has_child: manager
+      match_policy: first
+    children:
+      - config_report

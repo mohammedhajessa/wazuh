@@ -1,18 +1,29 @@
 ---
-# Mandatory post-change Core Validation (Layers 1-4) gate for roles/wazuh_local_config.
+# Selection-Aware Core Validation (Layers 1-4) Gate for roles/wazuh_local_config
 #
 # Strict contract:
-# - Evaluates ONLY Core Layers 1-4: package, identity, service, config.
-# - Unavailable Layer 5 telemetry (or unavailable central agent.conf sync) NEVER triggers rollback.
-# - Only a `failed` status in Layers 1-4 fails the assertion and triggers automatic rollback.
+# - Evaluates Core Layers 1-4 (package, identity, service, config) with selection-aware expectations:
+#   * expected_local_internal_options ONLY checks keys managed in this run (empty if no KV unit selected).
+#   * require_apt_protection ONLY enforced when APT protection was enabled (`present`).
+# - NEVER reports success when ANY mandatory check in Layers 1-4 is `failed` OR `unavailable`.
+# - Non-blocking exceptions ONLY:
+#   * Layer 5 (`telemetry`) checks being `unavailable` (warm-up tolerance).
+#   * `central_agent_conf_sync` being `unavailable` (Manager has not pushed group agent.conf yet);
+#     note that `central_agent_conf_sync` being `failed` (parse error / symlink) STILL fails the gate.
+#
+# Inputs (optional overrides for post-rollback verification):
+# - _core_gate_mode: 'post_apply' (default) | 'post_rollback'
+# - _core_gate_expected_lio: dict of expected local_internal_options (default derived from selection)
+# - _core_gate_require_apt: bool (default derived from APT protection selection)
+# - _core_gate_assert: bool (default true; set false when caller inspects `_core_gate_passed` directly)
 
-- name: LocalConfig | Run read-only Core Validation via roles/wazuh_validation
+- name: LocalConfig CoreGate | Run read-only Core Validation via roles/wazuh_validation
   ansible.builtin.include_role:
     name: wazuh_validation
   vars:
     wazuh_validation_require_enrolled: "{{ wazuh_local_config_identity_state == 'enrolled_complete' }}"
-    wazuh_validation_require_apt_protection: "{{ wazuh_local_config_apt_protection_state == 'present' }}"
-    wazuh_validation_expected_local_internal_options: "{{ wazuh_local_config_apply_result.effective_internal_options | default({}) }}"
+    wazuh_validation_require_apt_protection: "{{ _core_gate_require_apt | default(wazuh_local_config_apt_protection_state == 'present') | bool }}"
+    wazuh_validation_expected_local_internal_options: "{{ _core_gate_expected_lio | default(wazuh_local_config_effective_lio | default({})) }}"
     wazuh_validation_connect_retries: "{{ wazuh_local_config_connect_retries | int }}"
     wazuh_validation_connect_delay: "{{ wazuh_local_config_connect_delay | int }}"
     wazuh_validation_check_telemetry: "{{ wazuh_local_config_core_check_telemetry | bool }}"
@@ -21,49 +32,57 @@
     wazuh_validation_verbose_output: false
   when: wazuh_local_config_use_validation_role | bool
 
-- name: LocalConfig | Assert validation report structure is available for Core Layers 1-4 gate
-  ansible.builtin.assert:
-    that:
-      - wazuh_validation_report is defined
-      - wazuh_validation_report.layers is defined
-      - "'package' in wazuh_validation_report.layers"
-      - "'identity' in wazuh_validation_report.layers"
-      - "'service' in wazuh_validation_report.layers"
-      - "'config' in wazuh_validation_report.layers"
-    fail_msg: "Core Validation report missing required Layers 1-4 on {{ inventory_hostname }}."
-
-- name: LocalConfig | Evaluate Core Validation (Layers 1-4) statuses (Layer 5 unavailable is non-blocking)
+- name: LocalConfig CoreGate | Inspect Layers 1-4 checks for mandatory failed or unavailable states
   ansible.builtin.set_fact:
-    wazuh_local_config_layer1_ok: "{{ wazuh_validation_report.layers.package.status != 'failed' }}"
-    wazuh_local_config_layer2_ok: "{{ wazuh_validation_report.layers.identity.status != 'failed' }}"
-    wazuh_local_config_layer3_ok: "{{ wazuh_validation_report.layers.service.status != 'failed' }}"
-    wazuh_local_config_layer4_ok: "{{ wazuh_validation_report.layers.config.status != 'failed' }}"
-
-- name: LocalConfig | Compute aggregate Core Validation (Layers 1-4) pass state
-  ansible.builtin.set_fact:
-    wazuh_local_config_core_layers_ok: >-
+    _core_gate_report_present: >-
       {{
-        (wazuh_local_config_layer1_ok | bool)
-        and (wazuh_local_config_layer2_ok | bool)
-        and (wazuh_local_config_layer3_ok | bool)
-        and (wazuh_local_config_layer4_ok | bool)
+        (wazuh_validation_report is defined)
+        and (wazuh_validation_report.layers is defined)
+        and ('package' in wazuh_validation_report.layers)
+        and ('identity' in wazuh_validation_report.layers)
+        and ('service' in wazuh_validation_report.layers)
+        and ('config' in wazuh_validation_report.layers)
       }}
 
-- name: LocalConfig | Enforce Core Validation (Layers 1-4) gate after local configuration change
+- name: LocalConfig CoreGate | Collect failed and mandatory-unavailable checks across Layers 1-4
+  ansible.builtin.set_fact:
+    _core_gate_failed_checks: >-
+      {%- set bad = [] -%}
+      {%- for lname in ['package', 'identity', 'service', 'config'] -%}
+        {%- set layer = wazuh_validation_report.layers[lname] | default({}) -%}
+        {%- if (layer.status | default('')) == 'failed' and (layer.checks is not defined) -%}
+          {%- set _ = bad.append(lname ~ ':failed') -%}
+        {%- endif -%}
+        {%- for cname, cdata in (layer.checks | default({})).items() -%}
+          {%- set st = cdata.status | default('unavailable') -%}
+          {%- if st == 'failed' -%}
+            {%- set _ = bad.append(lname ~ '.' ~ cname ~ ':failed') -%}
+          {%- elif st == 'unavailable' and cname != 'central_agent_conf_sync' -%}
+            {%- set _ = bad.append(lname ~ '.' ~ cname ~ ':unavailable') -%}
+          {%- endif -%}
+        {%- endfor -%}
+      {%- endfor -%}
+      {{ bad }}
+  when: _core_gate_report_present | bool
+
+- name: LocalConfig CoreGate | Compute final Core Validation (Layers 1-4) pass boolean
+  ansible.builtin.set_fact:
+    wazuh_local_config_core_gate_issues: "{{ _core_gate_failed_checks | default(['missing_validation_report']) }}"
+    wazuh_local_config_core_gate_passed: >-
+      {{
+        (_core_gate_report_present | bool)
+        and ((_core_gate_failed_checks | default(['missing_validation_report'])) | length == 0)
+      }}
+
+- name: LocalConfig CoreGate | Enforce mandatory Core Validation (Layers 1-4) gate
   ansible.builtin.assert:
     that:
-      - wazuh_local_config_core_layers_ok | bool
+      - wazuh_local_config_core_gate_passed | bool
     fail_msg: >-
-      Core Validation (Layers 1-4) FAILED after local configuration change on {{ inventory_hostname }}:
-      package={{ wazuh_validation_report.layers.package.status }},
-      identity={{ wazuh_validation_report.layers.identity.status }},
-      service={{ wazuh_validation_report.layers.service.status }},
-      config={{ wazuh_validation_report.layers.config.status }}
-      (telemetry={{ wazuh_validation_report.layers.telemetry.status | default('n/a') }} is non-blocking).
+      Core Validation (Layers 1-4) FAILED ({{ _core_gate_mode | default('post_apply') }}) on {{ inventory_hostname }}:
+      mandatory_issues={{ wazuh_local_config_core_gate_issues }}
+      (Layer 5 telemetry={{ (wazuh_validation_report.layers.telemetry.status | default('n/a')) if (_core_gate_report_present | bool) else 'n/a' }} is non-blocking).
     success_msg: >-
-      Core Validation (Layers 1-4) PASSED on {{ inventory_hostname }}
-      (package={{ wazuh_validation_report.layers.package.status }},
-      identity={{ wazuh_validation_report.layers.identity.status }},
-      service={{ wazuh_validation_report.layers.service.status }},
-      config={{ wazuh_validation_report.layers.config.status }},
-      telemetry={{ wazuh_validation_report.layers.telemetry.status | default('n/a') }}).
+      Core Validation (Layers 1-4) PASSED ({{ _core_gate_mode | default('post_apply') }}) on {{ inventory_hostname }}
+      (telemetry={{ (wazuh_validation_report.layers.telemetry.status | default('n/a')) if (_core_gate_report_present | bool) else 'n/a' }}).
+  when: _core_gate_assert | default(true) | bool

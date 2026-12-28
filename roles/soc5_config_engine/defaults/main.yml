@@ -1,0 +1,49 @@
+---
+# Default variables for roles/soc5_config_engine (Generic, Reusable Declarative Configuration Engine)
+#
+# Domain-agnostic by design: reusable by local Wazuh configurations (Slice 4) as well as
+# future independent Features, Custom Scripts, and External Tools without modifying Python.
+
+# Directory containing declarative `api_version: soc5.config/v1` YAML files on Controller
+soc5_config_engine_catalog_dir: "{{ playbook_dir }}/../configurations"
+
+# Optional declarative `api_version: soc5.policy/v1` guardrail policy file on Controller (empty disables policy file)
+soc5_config_engine_policy_file: ""
+
+# Explicit selection of unit IDs (empty list = use enabled_by_default units + extra - exclude)
+soc5_config_engine_select: []
+soc5_config_engine_select_extra: []
+soc5_config_engine_exclude: []
+
+# Per-unit parameter overrides keyed by unit ID (merged from inventory group_vars/host_vars or -e)
+soc5_config_engine_overrides: {}
+
+# Dependency handling:
+# - strict (default): fail fast if a selected unit requires a dependency not in the selection
+# - auto_include: pull in required dependencies and apply in topological order
+soc5_config_engine_dependency_mode: "strict"
+
+# Enforce soft security defaults defined in policy (permanent locks are ALWAYS enforced regardless)
+soc5_config_engine_enforce_security_locks: true
+
+# Canonical allowed target root prefixes on endpoint (policy can further restrict exact targets)
+soc5_config_engine_allowed_roots: []
+
+# Optional pre-transforms executed inside the same transaction lock & backup manifest
+# Each entry: { id, target_path, script_path, params, restart_required }
+soc5_config_engine_pre_transforms: []
+
+# Optional pluggable staged validator executed BEFORE any live file write
+# Shape: { executable, script_path, args_template } or {}
+soc5_config_engine_staged_validator: {}
+
+# Per-endpoint transaction locking & backup settings
+soc5_config_engine_backup_root: "/var/tmp/soc5-config-backups"
+soc5_config_engine_lock_file: "/var/lock/soc5-config-engine.lock"
+soc5_config_engine_lock_timeout_seconds: 30
+
+# Display unified diffs on changes
+soc5_config_engine_show_diff: true
+
+# Privilege escalation (set false only in non-root local integration tests)
+soc5_config_engine_become: true

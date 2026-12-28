@@ -79,7 +79,7 @@ Ansible configuration tasks must **never** overwrite, delete, or commit these fi
 | Vulnerability Detection (central CTI) | Officially listed | **Not yet listed in 5.0.0 VD matrix** | Officially listed | **Must verify Ubuntu 26.04 CTI coverage in lab** |
 | Native FIM eBPF who-data | Kernel >= 5.8 + BTF | Kernel >= 5.8 + BTF | Kernel >= 5.8 + BTF | **Verify `(6048)` healthcheck on all 3 OSs** |
 | Default `block-ip` Active Response | `ufw` / `nftables` default | `ufw` / `nftables` default | `nftables` default | Disabled by default in Slice 4; verify before any future enablement |
-| Config validators (`-c <staged> -t`) | Supported in `v5.0.0` source | Supported in `v5.0.0` source | Supported in `v5.0.0` source | **Source-verified across all 5 daemons; auto-verified on live endpoints (valid + invalid candidates) by `roles/wazuh_local_config` before mutating config** |
+| Config validators (isolated staged `-t`) | 4 `-c` daemons + `unshare -m` `modulesd -t` | 4 `-c` daemons + `unshare -m` `modulesd -t` | 4 `-c` daemons + `unshare -m` `modulesd -t` | **Source-verified (`wazuh-modulesd` omits `-c` in `#ifdef CLIENT`); `validate_wazuh_staged.py` validates all 5 daemons fail-closed using private mount namespace isolation without exposing unvalidated config at live path — pending live lab proof** |
 
 ---
 
