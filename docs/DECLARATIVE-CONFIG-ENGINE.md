@@ -65,14 +65,52 @@ Each file under `configurations/*.yml` defines:
 
 ---
 
-## 4. Independent Execution, Targeting & Extensibility
+## 4. Native XML/CONF Input (Step 1 Pilot), Precedence & Selection
 
-- **Select 1 unit (non-interference):** `-e '{"soc5_config_select": ["active-response-posture"]}'`
-- **Select N units with inventory/CLI overrides:** `soc5_config_select` + `soc5_config_overrides`
-- **Select all default baseline units:** omit `soc5_config_select` (add opt-in units via `soc5_config_select_extra`, exclude via `soc5_config_exclude`)
-- **APT-only execution (zero unrelated config changes, zero service restart):** `-e wazuh_local_config_apt_only=true -e wazuh_local_config_apt_protection_state=present` (or `absent`)
+Administrators can author supported local Wazuh settings directly in their native formats without writing custom YAML operation lists, compiled on the Controller by the thin adapter in `roles/soc5_config_engine/files/compile_plan.py` and executed through the exact same guarded `config_engine.py` pipeline:
+
+- **Step 1 supported native components:**
+  - `logging` → `logging.xml` (e.g. `configurations/common/logging.xml`, `configurations/ubuntu24/logging.xml`)
+  - `internal-options` → `internal-options.conf` (e.g. `configurations/common/internal-options.conf`)
+- **Backward compatibility:** All six existing YAML units (`active-response-posture`, `agent-upgrade-wpk`, `local-internal-options-baseline`, `logging-format`, `agent-labels`, `agent-local-flags`) remain fully supported during incremental migration. Native `internal-options.conf` writes inside the same managed block (`SOC5-LOCAL-INTERNAL-OPTIONS-BASELINE`) as `local-internal-options-baseline` for seamless zero-diff transitions.
+
+### Deterministic 5-Tier File Precedence (One Authoritative Source per Component)
+
+1. `configurations/hosts/<inventory_hostname>/<id>.{xml,conf}` *(host-specific override)*
+2. `configurations/groups/<soc5_config_group_override>/<id>.{xml,conf}` *(explicit single-group override only)*
+3. `configurations/<os_family>/<id>.{xml,conf}` *(`ubuntu24`, `ubuntu26`, or `debian13`)*
+4. `configurations/common/<id>.{xml,conf}` *(shared baseline)*
+5. `configurations/<id>.yml` *(legacy YAML fallback)*
+
+### Additive Component Selection (No Silent Group Overwrite)
+
+Across overlapping Ansible inventory dimensions (`servers`/`workstations`, `ubuntu24`/`ubuntu26`/`debian13`, `staging`/`production`/`pilot`), configure disjoint layer lists instead of a single colliding list variable:
+
+- `soc5_configurations_base` (`group_vars/all/wazuh.yml`)
+- `soc5_configurations_os` (`group_vars/{ubuntu24,ubuntu26,debian13}.yml`)
+- `soc5_configurations_class` (`group_vars/{servers,workstations}.yml`)
+- `soc5_configurations_env` (`group_vars/{staging,production,pilot}.yml`)
+- `soc5_configurations_host` (`host_vars/<host>.yml`)
+- `soc5_configurations_exclude` (explicit exclusions)
+
+Effective additive list = `(base + os + class + env + host) | unique | difference(exclude)`. When all additive lists are empty, `playbooks/configure.yml` preserves the Slice 4 default baseline.
+
+### Independent Targeting & Explicit Removal
+
+- **Select 1 native or legacy unit (never modifies/deletes omitted units):**
+  `-e '{"soc5_config_select": ["logging"]}'` or `-e '{"soc5_config_select": ["internal-options"]}'`
+- **Explicitly remove a permitted opt-in component (`logging` in Step 1):**
+  `-e '{"soc5_config_remove": ["logging"]}'` *(omitting a component from selection never removes it)*
+- **Explicit single-group native file override:**
+  `-e soc5_config_group_override=staging -e '{"soc5_config_select": ["logging"]}'`
+- **APT-only execution (zero unrelated config changes, zero service restart):**
+  `-e wazuh_local_config_apt_only=true -e wazuh_local_config_apt_protection_state=present` (or `absent`)
 - **Batched host/group rollout:** `--limit <host_or_group> -e soc5_configure_serial=1`
-- **Remaining Local Configuration Gaps & Future Native Roles:** Documented (unimplemented) Wazuh 5.0 local-only configuration gaps (such as local `<localfile>` commands, `<wodle name="command">`, and `<socket>` while `*.remote_commands=0` stays locked) are tracked in `docs/CONFIGURATION-OWNERSHIP.md` Section 6. Future external tools (including Rustinel) and custom scripts use small, independent native Ansible roles (`apt`, `copy`, `template`, `systemd`) rather than a generic endpoint platform.
+
+### Step 1 Known Limitations
+
+- Only `logging.xml` and `internal-options.conf` are supported as native inputs in Step 1; all other components (`active-response-posture`, `agent-upgrade-wpk`, `agent-labels`, `agent-local-flags`) continue using their existing YAML units until Step 2 migration. Unsupported native files fail explicitly at compile time.
+- Remaining documented (unimplemented) Wazuh 5.0 local-only configuration gaps (local `<localfile>` commands, `<wodle name="command">`, `<socket>`, local SCA policies, custom Active Response executables) are tracked in `docs/CONFIGURATION-OWNERSHIP.md` Section 6.
 
 ---
 

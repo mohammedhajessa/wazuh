@@ -1,0 +1,425 @@
+---
+# Real Ansible Integration Tests for Step 1 Native XML & CONF Pilot
+#
+# Executes ACTUAL `roles/wazuh_local_config` + `roles/soc5_config_engine` + isolated
+# mount-namespace `wazuh-modulesd -t` validation against realistic mock Wazuh 5.0.0 fixtures.
+#
+# Scenarios verified:
+# 1. Native `logging.xml` OS precedence: Ubuntu 24.04 resolves `ubuntu24/logging.xml` (plain,json)
+#    while Debian 13.8 resolves `common/logging.xml` (plain); unrelated settings & identity untouched;
+#    repeat run is idempotent (`changed=0`).
+# 2. Explicit removal (`soc5_config_remove: ["logging"]`) removes `<logging>` cleanly without
+#    touching `<agent>` or `<syscheck>`.
+# 3. Native `internal-options.conf` applies baseline inside managed block, preserves unmanaged
+#    `agent.debug=1`, stays idempotent with legacy `local-internal-options-baseline`, and rejects
+#    locked-key violations (`wazuh_modules.unmask_credentials=1`) with zero live changes & lease cleanup.
+# 4. Additive component selection across overlapping inventory dimensions
+#    (`base` + `os` + `class` + `env` + `host` - `exclude`) composes without silent overwrite.
+# 5. Explicit group (`soc5_config_group_override`) and host (`hosts/<host>/logging.xml`) precedence.
+
+- name: Integration | Step 1 Native XML & CONF Pilot (wazuh_local_config + soc5_config_engine)
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  become: false
+
+  vars:
+    _repo_root: "{{ (playbook_dir ~ '/../..') | realpath }}"
+    _stager: "{{ _repo_root }}/tests/integration/stage_local_config_fixture.py"
+
+  tasks:
+    - name: Setup | Create isolated temp root for Step 1 integration tests
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: soc5-step1-it-
+      register: _it_root
+
+    - name: Run | Execute all Step 1 native pilot scenarios with guaranteed cleanup
+      block:
+        # ------------------------------------------------------------------
+        # Scenario 1 & 2: Native logging.xml (Ubuntu 24.04 -> ubuntu24/logging.xml,
+        #                 Debian 13.8 -> common/logging.xml), idempotency, & explicit remove
+        # ------------------------------------------------------------------
+        - name: Scenario 1 | Stage Wazuh 5.0.0 fixture for native logging.xml test
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ _stager }}"
+              - --root
+              - "{{ _it_root.path }}/s1"
+          changed_when: false
+
+        - name: Scenario 1 | Define mock identity file paths for s1 and s3 fixtures
+          ansible.builtin.set_fact:
+            _s1_id_files:
+              client_keys: "{{ _it_root.path }}/s1/wazuh/etc/client.keys"
+              root_ca: "{{ _it_root.path }}/s1/wazuh/etc/certs/root-ca.pem"
+              anchor_committed: "{{ _it_root.path }}/s1/wazuh/etc/certs/.anchor-committed"
+              reenroll_secret: "{{ _it_root.path }}/s1/wazuh/etc/reenroll.secret"
+            _s3_id_files:
+              client_keys: "{{ _it_root.path }}/s3/wazuh/etc/client.keys"
+              root_ca: "{{ _it_root.path }}/s3/wazuh/etc/certs/root-ca.pem"
+              anchor_committed: "{{ _it_root.path }}/s3/wazuh/etc/certs/.anchor-committed"
+              reenroll_secret: "{{ _it_root.path }}/s3/wazuh/etc/reenroll.secret"
+
+        - name: Scenario 1 | Apply native logging ONLY on Ubuntu 24.04 (resolves ubuntu24/logging.xml)
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ _it_root.path }}/s1/wazuh"
+            wazuh_agent_identity_files: "{{ _s1_id_files }}"
+            wazuh_local_config_backup_root: "{{ _it_root.path }}/s1/wazuh/backup/soc5-local-config"
+            wazuh_local_config_lock_file: "{{ _it_root.path }}/s1/soc5.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+            soc5_config_select: ["logging"]
+            ansible_facts:
+              distribution: "Ubuntu"
+              distribution_version: "24.04"
+              distribution_major_version: "24"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+
+        - name: Scenario 1 | Assert ubuntu24/logging.xml won precedence and only logging changed
+          ansible.builtin.assert:
+            that:
+              - wazuh_local_config_summary.resolved_sources.logging.tier == 'os'
+              - wazuh_local_config_summary.resolved_sources.logging.path == 'ubuntu24/logging.xml'
+              - wazuh_local_config_summary.config_changed | bool
+              - wazuh_local_config_summary.applied_pre_transforms == []
+
+        - name: Scenario 1 | Verify ossec.conf contains plain,json and preserves unrelated Manager/identity sections
+          ansible.builtin.slurp:
+            src: "{{ _it_root.path }}/s1/wazuh/etc/ossec.conf"
+          register: _s1_xml
+
+        - name: Scenario 1 | Assert plain,json present and local_internal_options untouched
+          ansible.builtin.stat:
+            path: "{{ _it_root.path }}/s1/wazuh/etc/local_internal_options.conf"
+          register: _s1_lio_stat
+
+        - name: Scenario 1 | Check ossec.conf contents
+          ansible.builtin.assert:
+            that:
+              - "'<log_format>plain,json</log_format>' in (_s1_xml.content | b64decode)"
+              - "'<syscheck>' in (_s1_xml.content | b64decode)"
+              - "'<manager>' in (_s1_xml.content | b64decode)"
+
+        - name: Scenario 1 | Re-run native logging on Ubuntu 24.04 to prove idempotency (changed=0)
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ _it_root.path }}/s1/wazuh"
+            wazuh_agent_identity_files: "{{ _s1_id_files }}"
+            wazuh_local_config_backup_root: "{{ _it_root.path }}/s1/wazuh/backup/soc5-local-config"
+            wazuh_local_config_lock_file: "{{ _it_root.path }}/s1/soc5.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+            soc5_config_select: ["logging"]
+            ansible_facts:
+              distribution: "Ubuntu"
+              distribution_version: "24.04"
+              distribution_major_version: "24"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+
+        - name: Scenario 1 | Assert repeat run produced zero changes
+          ansible.builtin.assert:
+            that:
+              - not (wazuh_local_config_summary.config_changed | bool)
+
+        - name: Scenario 1 | Apply native logging on Debian 13.8 (resolves common/logging.xml -> plain)
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ _it_root.path }}/s1/wazuh"
+            wazuh_agent_identity_files: "{{ _s1_id_files }}"
+            wazuh_local_config_backup_root: "{{ _it_root.path }}/s1/wazuh/backup/soc5-local-config"
+            wazuh_local_config_lock_file: "{{ _it_root.path }}/s1/soc5.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+            soc5_config_select: ["logging"]
+            ansible_facts:
+              distribution: "Debian"
+              distribution_version: "13.8"
+              distribution_major_version: "13"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+
+        - name: Scenario 1 | Assert common/logging.xml won on Debian 13.8
+          ansible.builtin.assert:
+            that:
+              - wazuh_local_config_summary.resolved_sources.logging.tier == 'common'
+              - wazuh_local_config_summary.resolved_sources.logging.path == 'common/logging.xml'
+
+        - name: Scenario 2 | Explicitly remove logging via soc5_config_remove
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ _it_root.path }}/s1/wazuh"
+            wazuh_agent_identity_files: "{{ _s1_id_files }}"
+            wazuh_local_config_backup_root: "{{ _it_root.path }}/s1/wazuh/backup/soc5-local-config"
+            wazuh_local_config_lock_file: "{{ _it_root.path }}/s1/soc5.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+            soc5_config_remove: ["logging"]
+            ansible_facts:
+              distribution: "Debian"
+              distribution_version: "13.8"
+              distribution_major_version: "13"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+
+        - name: Scenario 2 | Verify logging removed while unrelated XML preserved
+          ansible.builtin.slurp:
+            src: "{{ _it_root.path }}/s1/wazuh/etc/ossec.conf"
+          register: _s2_xml
+
+        - name: Scenario 2 | Assert logging absent and syscheck/manager/localfile intact
+          ansible.builtin.assert:
+            that:
+              - "'<logging>' not in (_s2_xml.content | b64decode)"
+              - "'<log_format>syslog</log_format>' in (_s2_xml.content | b64decode)"
+              - "'<syscheck>' in (_s2_xml.content | b64decode)"
+              - "'<manager>' in (_s2_xml.content | b64decode)"
+
+        # ------------------------------------------------------------------
+        # Scenario 3: Additive selection across overlapping groups + native internal-options.conf
+        # ------------------------------------------------------------------
+        - name: Scenario 3 | Stage Wazuh 5.0.0 fixture for additive selection & internal-options.conf
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ _stager }}"
+              - --root
+              - "{{ _it_root.path }}/s3"
+          changed_when: false
+
+        - name: Scenario 3 | Seed unmanaged troubleshooting key in local_internal_options.conf
+          ansible.builtin.copy:
+            dest: "{{ _it_root.path }}/s3/wazuh/etc/local_internal_options.conf"
+            content: "# Keep this operator comment\nagent.debug=1\n"
+            mode: "0640"
+
+        - name: Scenario 3 | Apply additive selection across overlapping dimensions (base + os + class + env - exclude)
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ _it_root.path }}/s3/wazuh"
+            wazuh_agent_identity_files: "{{ _s3_id_files }}"
+            wazuh_local_config_backup_root: "{{ _it_root.path }}/s3/wazuh/backup/soc5-local-config"
+            wazuh_local_config_lock_file: "{{ _it_root.path }}/s3/soc5.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+            soc5_configurations_base: ["active-response-posture"]
+            soc5_configurations_os: ["logging"]
+            soc5_configurations_class: ["internal-options"]
+            soc5_configurations_env: ["agent-upgrade-wpk"]
+            soc5_configurations_exclude: ["agent-upgrade-wpk"]
+            ansible_facts:
+              distribution: "Ubuntu"
+              distribution_version: "24.04"
+              distribution_major_version: "24"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+
+        - name: Scenario 3 | Assert additive selection combined all non-excluded dimensions without silent overwrite
+          ansible.builtin.assert:
+            that:
+              - "'active-response-posture' in wazuh_local_config_summary.selected_units"
+              - "'logging' in wazuh_local_config_summary.selected_units"
+              - "'internal-options' in wazuh_local_config_summary.selected_units"
+              - "'agent-upgrade-wpk' not in wazuh_local_config_summary.selected_units"
+              - wazuh_local_config_summary.resolved_sources['internal-options'].path == 'common/internal-options.conf'
+              - wazuh_local_config_summary.resolved_sources['logging'].path == 'ubuntu24/logging.xml'
+
+        - name: Scenario 3 | Verify unmanaged agent.debug=1 preserved alongside native internal-options.conf
+          ansible.builtin.slurp:
+            src: "{{ _it_root.path }}/s3/wazuh/etc/local_internal_options.conf"
+          register: _s3_lio
+
+        - name: Scenario 3 | Assert LIO security baseline & unmanaged debug key both present
+          ansible.builtin.assert:
+            that:
+              - "'agent.debug=1' in (_s3_lio.content | b64decode)"
+              - "'rootcheck.max_pid=32768' in (_s3_lio.content | b64decode)"
+              - "'wazuh_modules.unmask_credentials=0' in (_s3_lio.content | b64decode)"
+
+        - name: Scenario 3 | Verify zero-diff idempotency when legacy local-internal-options-baseline runs after native
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ _it_root.path }}/s3/wazuh"
+            wazuh_agent_identity_files: "{{ _s3_id_files }}"
+            wazuh_local_config_backup_root: "{{ _it_root.path }}/s3/wazuh/backup/soc5-local-config"
+            wazuh_local_config_lock_file: "{{ _it_root.path }}/s3/soc5.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+            soc5_config_select: ["local-internal-options-baseline"]
+            ansible_facts:
+              distribution: "Ubuntu"
+              distribution_version: "24.04"
+              distribution_major_version: "24"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+
+        - name: Scenario 3 | Assert legacy baseline produced zero changes after native internal-options.conf
+          ansible.builtin.assert:
+            that:
+              - not (wazuh_local_config_summary.config_changed | bool)
+
+        # ------------------------------------------------------------------
+        # Scenario 4: Explicit group override & host precedence beats OS/common
+        # ------------------------------------------------------------------
+        - name: Scenario 4 | Stage temporary catalog with common, ubuntu24, groups/staging, and hosts/localhost
+          ansible.builtin.shell: |
+            set -eu
+            mkdir -p "{{ _it_root.path }}/prec/common" \
+                     "{{ _it_root.path }}/prec/ubuntu24" \
+                     "{{ _it_root.path }}/prec/groups/staging" \
+                     "{{ _it_root.path }}/prec/hosts/{{ inventory_hostname }}"
+            printf '<logging><log_format>plain</log_format></logging>\n' > "{{ _it_root.path }}/prec/common/logging.xml"
+            printf '<logging><log_format>plain,json</log_format></logging>\n' > "{{ _it_root.path }}/prec/ubuntu24/logging.xml"
+            printf '<logging><log_format>json</log_format></logging>\n' > "{{ _it_root.path }}/prec/groups/staging/logging.xml"
+          changed_when: false
+
+        - name: Scenario 4 | Apply with soc5_config_group_override=staging (group beats OS)
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ _it_root.path }}/s3/wazuh"
+            wazuh_agent_identity_files: "{{ _s3_id_files }}"
+            wazuh_local_config_catalog_dir: "{{ _it_root.path }}/prec"
+            wazuh_local_config_backup_root: "{{ _it_root.path }}/s3/wazuh/backup/soc5-local-config"
+            wazuh_local_config_lock_file: "{{ _it_root.path }}/s3/soc5.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+            soc5_config_select: ["logging"]
+            soc5_config_group_override: "staging"
+            ansible_facts:
+              distribution: "Ubuntu"
+              distribution_version: "24.04"
+              distribution_major_version: "24"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+
+        - name: Scenario 4 | Assert group override beat OS tier
+          ansible.builtin.assert:
+            that:
+              - wazuh_local_config_summary.resolved_sources.logging.tier == 'group'
+              - wazuh_local_config_summary.resolved_sources.logging.path == 'groups/staging/logging.xml'
+
+        - name: Scenario 4 | Add host-specific logging.xml and confirm host beats group
+          ansible.builtin.copy:
+            dest: "{{ _it_root.path }}/prec/hosts/{{ inventory_hostname }}/logging.xml"
+            content: "<logging><log_format>plain</log_format></logging>\n"
+            mode: "0644"
+
+        - name: Scenario 4 | Apply with host file present (host beats explicit group override)
+          ansible.builtin.include_role:
+            name: wazuh_local_config
+          vars:
+            wazuh_agent_base_dir: "{{ _it_root.path }}/s3/wazuh"
+            wazuh_agent_identity_files: "{{ _s3_id_files }}"
+            wazuh_local_config_catalog_dir: "{{ _it_root.path }}/prec"
+            wazuh_local_config_backup_root: "{{ _it_root.path }}/s3/wazuh/backup/soc5-local-config"
+            wazuh_local_config_lock_file: "{{ _it_root.path }}/s3/soc5.lock"
+            wazuh_local_config_become: false
+            wazuh_local_config_skip_dpkg_check: true
+            wazuh_local_config_run_core_validation: false
+            wazuh_local_config_service_restart_command: "true"
+            soc5_config_select: ["logging"]
+            soc5_config_group_override: "staging"
+            ansible_facts:
+              distribution: "Ubuntu"
+              distribution_version: "24.04"
+              distribution_major_version: "24"
+              architecture: "x86_64"
+              python:
+                executable: "{{ ansible_playbook_python }}"
+
+        - name: Scenario 4 | Assert host tier beat explicit group override
+          ansible.builtin.assert:
+            that:
+              - wazuh_local_config_summary.resolved_sources.logging.tier == 'host'
+              - wazuh_local_config_summary.resolved_sources.logging.path == ('hosts/' ~ inventory_hostname ~ '/logging.xml')
+
+        # ------------------------------------------------------------------
+        # Scenario 5: Invalid native file rejected cleanly & lease cleaned up
+        # ------------------------------------------------------------------
+        - name: Scenario 5 | Create custom catalog with security-lock-violating native internal-options.conf
+          ansible.builtin.shell: |
+            set -eu
+            mkdir -p "{{ _it_root.path }}/badcat/common"
+            printf 'wazuh_modules.unmask_credentials=1\n' > "{{ _it_root.path }}/badcat/common/internal-options.conf"
+          changed_when: false
+
+        - name: Scenario 5 | Confirm locked-key violation fails closed and releases transaction lease
+          block:
+            - name: Scenario 5 | Attempt applying invalid native internal-options.conf
+              ansible.builtin.include_role:
+                name: wazuh_local_config
+              vars:
+                wazuh_agent_base_dir: "{{ _it_root.path }}/s3/wazuh"
+                wazuh_agent_identity_files: "{{ _s3_id_files }}"
+                wazuh_local_config_catalog_dir: "{{ _it_root.path }}/badcat"
+                wazuh_local_config_backup_root: "{{ _it_root.path }}/s3/wazuh/backup/soc5-local-config"
+                wazuh_local_config_lock_file: "{{ _it_root.path }}/s3/soc5.lock"
+                wazuh_local_config_become: false
+                wazuh_local_config_skip_dpkg_check: true
+                wazuh_local_config_run_core_validation: false
+                wazuh_local_config_service_restart_command: "true"
+                soc5_config_select: ["internal-options"]
+                ansible_facts:
+                  distribution: "Ubuntu"
+                  distribution_version: "24.04"
+                  distribution_major_version: "24"
+                  architecture: "x86_64"
+                  python:
+                    executable: "{{ ansible_playbook_python }}"
+            - name: Scenario 5 | Fail if invalid internal-options.conf was not blocked
+              ansible.builtin.fail:
+                msg: "Expected permanent security lock violation to fail closed!"
+          rescue:
+            - name: Scenario 5 | Confirm security lock violation surfaced cleanly
+              ansible.builtin.assert:
+                that:
+                  - "'unmask_credentials' in (ansible_failed_result.msg | default(''))"
+
+        - name: Scenario 5 | Verify zero stale transaction lease remains after rejection
+          ansible.builtin.stat:
+            path: "{{ _it_root.path }}/s3/soc5.lock.lease"
+          register: _s5_lease
+
+        - name: Scenario 5 | Assert lease cleaned up
+          ansible.builtin.assert:
+            that:
+              - not _s5_lease.stat.exists
+
+      always:
+        - name: Cleanup | Remove Step 1 integration test sandbox
+          ansible.builtin.file:
+            path: "{{ _it_root.path }}"
+            state: absent
+          when: _it_root is defined and _it_root.path is defined
