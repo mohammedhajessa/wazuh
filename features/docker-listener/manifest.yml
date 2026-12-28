@@ -1,0 +1,67 @@
+---
+api_version: soc5.feature/v1
+id: docker-listener
+version: "1.0.0"
+description: >-
+  Endpoint-side Python Docker SDK prerequisite (offline Nexus python3-docker),
+  urllib3 compatibility check, and Docker UNIX socket readiness validation for
+  the Wazuh 5.0.0 Docker Listener wodle.
+ownership_note: >-
+  Wazuh Manager retains sole ownership of <wodle name="docker-listener"> via
+  /var/ossec/etc/shared/agent.conf. Ansible installs ONLY the offline Nexus
+  python3-docker dependency and verifies compatibility + /var/run/docker.sock
+  readiness. Ansible strictly NEVER installs, starts, or stops docker.io/docker.service.
+
+applies_to:
+  distributions:
+    - Ubuntu
+    - Debian
+  architectures:
+    - x86_64
+    - aarch64
+
+dependencies: []
+conflicts: []
+
+packages:
+  common:
+    - python3-docker
+
+artifacts: []
+services: []
+config: {}
+
+central_active_guards:
+  - description: "Central Docker Listener wodle in agent.conf"
+    section: wodle
+    attr_filter:
+      name: docker-listener
+
+validation:
+  probes:
+    - name: docker_listener_wodle
+      kind: file_exists
+      path: "{{ wazuh_agent_base_dir }}/wodles/docker/DockerListener"
+      require_executable: true
+    - name: python3_docker_sdk
+      kind: python_module
+      module: docker
+      check_docker_urllib3_compat: true
+    - name: docker_unix_socket
+      kind: unix_socket
+      path: "/var/run/docker.sock"
+  central_checks:
+    - section: wodle
+      attr_filter:
+        name: docker-listener
+  runtime_log_patterns:
+    - 'wazuh-modulesd:docker-listener:.*Starting to listening Docker events'
+    - 'wazuh-modulesd:docker-listener:.*Started'
+  runtime_negative_log_patterns:
+    - 'wazuh-modulesd:docker-listener:.*ERROR:'
+    - 'wazuh-modulesd:docker-listener:.*ModuleNotFoundError'
+    - 'wazuh-modulesd:docker-listener:.*URLSchemeUnknown'
+    - 'wazuh-modulesd:docker-listener:.*PermissionError'
+  telemetry_log_patterns:
+    - 'wazuh-modulesd:docker-listener:.*Sending'
+    - 'wazuh-modulesd:docker-listener:.*event.*sent'

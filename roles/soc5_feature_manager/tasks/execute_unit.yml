@@ -106,6 +106,7 @@
                 'rotated_log_glob': soc5_feature_rotated_log_glob,
                 'mock_pkg_db_file': soc5_feature_mock_pkg_db_file,
                 'mock_systemd_state_file': soc5_feature_mock_systemd_file,
+                'probe_overrides': soc5_feature_probe_overrides | default({}),
                 'host_context': {
                   'os_distribution': ansible_facts['distribution'],
                   'os_version': ansible_facts['distribution_version'],

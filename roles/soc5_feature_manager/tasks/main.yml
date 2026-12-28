@@ -135,7 +135,8 @@
                   'os_distribution': ansible_facts['distribution'],
                   'os_version': ansible_facts['distribution_version'],
                   'os_major_version': ansible_facts['distribution_major_version'],
-                  'arch': ansible_facts['architecture']
+                  'arch': ansible_facts['architecture'],
+                  'wazuh_agent_base_dir': soc5_feature_agent_base_dir
                 }
               } | to_json | b64encode
             }}

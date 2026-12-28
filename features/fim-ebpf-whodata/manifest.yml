@@ -1,0 +1,64 @@
+---
+api_version: soc5.feature/v1
+id: fim-ebpf-whodata
+version: "1.0.0"
+description: >-
+  Endpoint-side kernel/BTF readiness and 4-tier validation for Wazuh 5.0.0 FIM
+  eBPF Who-data monitoring. Purely read-only readiness scope (no extra packages,
+  no local ossec.conf edits, no central policy exceptions).
+ownership_note: >-
+  Wazuh Manager retains sole ownership of <syscheck> (including <whodata><provider>ebpf</provider>
+  and <directories whodata="yes">) via /var/ossec/etc/shared/agent.conf. Ansible verifies
+  Linux kernel >= 5.8, BTF (/sys/kernel/btf/vmlinux), wazuh-syscheckd, eBPF healthcheck
+  runtime logs (without audit fallback 6959), and FIM synchronization delivery.
+
+applies_to:
+  distributions:
+    - Ubuntu
+    - Debian
+  architectures:
+    - x86_64
+    - aarch64
+
+dependencies: []
+conflicts: []
+
+packages: {}
+artifacts: []
+services: []
+config: {}
+
+central_active_guards:
+  - description: "Central FIM eBPF Who-data provider in agent.conf"
+    section: syscheck
+    child_tag: provider
+    child_text_equals: ebpf
+
+validation:
+  probes:
+    - name: kernel_ebpf_min
+      kind: kernel_min_version
+      min_version: "5.8"
+    - name: btf_vmlinux
+      kind: btf_available
+      path: "/sys/kernel/btf/vmlinux"
+    - name: syscheckd_binary
+      kind: file_exists
+      path: "{{ wazuh_agent_base_dir }}/bin/wazuh-syscheckd"
+      require_executable: true
+  central_checks:
+    - section: syscheck
+      child_tag: directories
+      child_attr_filter:
+        whodata: "yes"
+  runtime_log_patterns:
+    - 'wazuh-syscheckd:.*\(6048\):.*eBPF'
+    - 'wazuh-syscheckd:.*eBPF.*healthcheck.*(success|succeeded|passed)'
+    - 'wazuh-syscheckd:.*Started eBPF who-data'
+  runtime_negative_log_patterns:
+    - 'wazuh-syscheckd:.*\(6959\):'
+    - 'wazuh-syscheckd:.*eBPF.*fallback'
+    - 'wazuh-syscheckd:.*Failed to.*eBPF'
+  telemetry_log_patterns:
+    - 'wazuh-syscheckd:.*FIM synchronization finished successfully'
+    - 'wazuh-syscheckd:.*FIM synchronization finished: nothing to send'

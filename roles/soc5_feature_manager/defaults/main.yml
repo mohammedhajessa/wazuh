@@ -55,4 +55,5 @@ soc5_feature_fail_on_validation_failure: true
 soc5_feature_become: true
 soc5_feature_mock_pkg_db_file: ""
 soc5_feature_mock_systemd_file: ""
+soc5_feature_probe_overrides: {}
 soc5_feature_staged_validator: {}

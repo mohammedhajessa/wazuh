@@ -177,14 +177,25 @@ def _normalize_ref(raw: str, default_kind: str, catalog: dict[str, dict]) -> str
     raise ValueError(f"Requested unit '{s}' not found in catalog (kind='{default_kind}').")
 
 
-def _compile_unit(doc: dict, systemd_unit_dir: str) -> dict:
+def _subst_base_dir(obj: object, base_dir: str) -> object:
+    if isinstance(obj, str):
+        return obj.replace("{{ wazuh_agent_base_dir }}", base_dir)
+    if isinstance(obj, list):
+        return [_subst_base_dir(i, base_dir) for i in obj]
+    if isinstance(obj, dict):
+        return {k: _subst_base_dir(v, base_dir) for k, v in obj.items()}
+    return obj
+
+
+def _compile_unit(doc: dict, systemd_unit_dir: str, host_ctx: dict) -> dict:
     owner_ref = doc["_owner_ref"]
     mdir = doc["_manifest_dir"]
+    base_dir = str(host_ctx.get("wazuh_agent_base_dir") or "/var/ossec").rstrip("/")
 
     # 1. Resolve file artifacts with mandatory Controller-side SHA-256 verification
     compiled_artifacts: list[dict] = []
     for raw_art in (doc.get("artifacts") or []):
-        dest = str(raw_art.get("dest") or "").strip()
+        dest = str(raw_art.get("dest") or "").strip().replace("{{ wazuh_agent_base_dir }}", base_dir)
         if not dest:
             raise ValueError(f"Manifest '{owner_ref}': artifact missing required 'dest'.")
         entry: dict = {
@@ -288,6 +299,8 @@ def _compile_unit(doc: dict, systemd_unit_dir: str) -> dict:
             "caller_ref": owner_ref,
         }
 
+    compiled_validation = _subst_base_dir(dict(doc.get("validation") or {}), base_dir)
+
     return {
         "api_version": doc["api_version"],
         "kind": doc["_kind"],
@@ -304,7 +317,7 @@ def _compile_unit(doc: dict, systemd_unit_dir: str) -> dict:
         "daemon_reload_needed": daemon_reload_needed,
         "config": compiled_cfg,
         "central_active_guards": list(doc.get("central_active_guards") or []),
-        "validation": dict(doc.get("validation") or {}),
+        "validation": compiled_validation,
     }
 
 
@@ -449,7 +462,7 @@ def compile_feature_plan(req: dict) -> dict:
         for r in resolved_refs:
             dfs_fwd(r, [])
 
-    compiled_units = [_compile_unit(catalog[r], systemd_unit_dir) for r in ordered_refs]
+    compiled_units = [_compile_unit(catalog[r], systemd_unit_dir, host_ctx) for r in ordered_refs]
     return {
         "ok": True,
         "action": action,

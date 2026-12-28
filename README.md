@@ -21,10 +21,11 @@ Single-tree Ansible automation project for installing, enrolling, configuring, u
 | `docs/CONFIGURATION-OWNERSHIP.md` | **Implemented** | Verified Wazuh 5.0.0 Manager vs. Ansible ownership matrix (prerequisite before local config role) |
 | `playbooks/install.yml` (`wazuh_install`, `wazuh_enrollment`) | **Verified** | Offline DEB transfer + official `v5.0.0` `_gpgbuilder` signature verifier + token-driven `--token-file` enrollment (token = single source of truth); verified on Ubuntu 24.04, Ubuntu 26.04, and Debian 13.x |
 | `playbooks/validate.yml` (`wazuh_validation`) | **Verified** | Strictly read-only 5-layer validation (package, identity, service/daemons, config/drift, 4-stage telemetry with bounded daily rotated `.log.gz` recovery) distinguishing `passed`, `failed`, `disabled`, `not_applicable`, and `unavailable` |
-| `tests/` (`test_*.py`, `tests/integration/`) | **Verified** | 48 Python unit tests (`test_shared_primitives.py`, `test_feature_manager.py`, `test_config_engine.py`, `test_wazuh_local_config.py`, `test_os_detection.py`, `test_wazuh_validation.py`) + 4 real Ansible integration suites covering Slices 1–5A |
+| `tests/` (`test_*.py`, `tests/integration/`) | **Verified** | 51 Python unit tests (`test_slice5b_features.py`, `test_shared_primitives.py`, `test_feature_manager.py`, `test_config_engine.py`, `test_wazuh_local_config.py`, `test_os_detection.py`, `test_wazuh_validation.py`) + 5 real Ansible integration suites covering Slices 1–5B |
 | `configurations/` & `roles/soc5_config_engine/` | **Verified** | Generic, reusable declarative XML/KV configuration engine (`soc5.config/v1` + `soc5.policy/v1`) with cross-step transaction lease locking, concurrency detection, overlap detection, canonical path enforcement, SHA-256 backups, and verified rollback |
 | `playbooks/configure.yml` (`wazuh_local_config`) | **Verified (Merged)** | Final 3-host idempotency, isolated staged validation (`unshare -m` `wazuh-modulesd -t` + 4 `-c` daemons), Core Validation (Layers 1–4), and APT-only dry-run accepted on Ubuntu 24.04, Ubuntu 26.04, and Debian 13.8 (commit `0368075`). APT protection remains `unmanaged` by default; rollback recovery is verified in **simulated** tests only; **WPK+APT compatibility testing remains outstanding** (`docs/DECLARATIVE-CONFIG-ENGINE.md`) |
 | `lib/soc5_state_store.py`, `roles/soc5_{pkg,artifact,service,feature}_manager/` & `playbooks/features.yml` | **Verified (Slice 5A — Merged)** | Fleet-accepted on commit `c15efd5` (all 11 commands, 48/48 unit tests, all 4 integration suites, 3 live endpoints passed all 5 Wazuh layers: 55 passed / 6 disabled / 2 N/A / 0 failed / 0 unavailable, zero stale leases). Remaining Slice 5A limitations: integration suite uses mocked pkg/systemd backends and live run was empty-selection validation (`docs/SLICE5-FEATURE-LIFECYCLE.md`) |
+| `features/{fim-ebpf-whodata,fim-audit-whodata,docker-listener}/` | **Implemented (Slice 5B — Branch)** | Declarative endpoint prerequisite/readiness manifests reusing Slice 5A primitives with zero `ossec.conf` mutations and zero policy exceptions (pending live Nexus & 3-host lab acceptance; Slice 5C not yet implemented) |
 | `playbooks/tools.yml` | Planned (Slice 6) | Modular external tool roles (Auditd rule suites, YARA, ClamAV, and **Rustinel** preserving official Wazuh Sigma & CTI/IOC detection) reusing Slice 5A shared primitives + existing Nexus APT |
 | `playbooks/site.yml` | Planned | End-to-end orchestration playbook composing the modular lifecycle playbooks |
 
@@ -38,7 +39,7 @@ playbooks/
 ├── precheck.yml      # [VERIFIED] Read-only endpoint & identity precheck
 ├── install.yml       # [VERIFIED] Offline verified DEB install + token-driven enrollment
 ├── configure.yml     # [VERIFIED] Declarative local configuration lifecycle (WPK+APT compat pending)
-├── features.yml      # [SLICE 5A] Generic local feature & custom script lifecycle (5B/5C catalogs pending)
+├── features.yml      # [SLICE 5A MERGED / 5B BRANCH] Local feature & custom script lifecycle (5C pending)
 ├── tools.yml         # [PLANNED] Modular external tool add/update/remove (Slice 6)
 └── validate.yml      # [VERIFIED] Read-only 5-layer post-change & drift validation
 ```
@@ -138,6 +139,7 @@ ansible-playbook -i tests/integration/inventory.yml tests/integration/test_os_de
 ansible-playbook -i tests/integration/inventory.yml tests/integration/test_wazuh_validation.yml
 ansible-playbook -i tests/integration/inventory.yml tests/integration/test_wazuh_local_config.yml
 ansible-playbook -i tests/integration/inventory.yml tests/integration/test_features.yml
+ansible-playbook -i tests/integration/inventory.yml tests/integration/test_slice5b_features.yml
 ```
 
 ---

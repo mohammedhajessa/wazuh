@@ -4,10 +4,13 @@
 
 Slice 5 manages **strictly endpoint-side feature prerequisites and custom scripts** that **cannot** be managed safely through Wazuh Manager centralized configuration (`agent.conf`).
 
-- **Slice 5A (Accepted & Merged into `main`):** Shared endpoint primitives, central policy exception registry, shared provenance/refcount state store, generic feature & script lifecycle orchestrator, pre-disable central guards, strictly read-only 4-tier validation, and `playbooks/features.yml`.
-- **Slice 5B (Next):** FIM eBPF Who-data readiness, FIM Audit Who-data prerequisites, and Docker Listener prerequisites reusing Slice 5A primitives with live offline Nexus verification.
-- **Slice 5C (Planned):** Local SCA policies, custom Active Response binaries, local Command Monitoring, local Sockets, and independent custom resource monitoring scripts.
-- **Slice 6 (Planned):** External security tools (`tools/*/manifest.yml` — Auditd rule suites, YARA, ClamAV, and **Rustinel**, preserving official Wazuh 5.0.0 Sigma and CTI/IOC detection without duplicating Wazuh Manager/Indexer detection pipelines) reusing the exact Slice 5A shared primitives.
+- **Slice 5A (Accepted & Merged into `main` at `d91d170`):** Shared endpoint primitives, central policy exception registry, shared provenance/refcount state store, generic feature & script lifecycle orchestrator, pre-disable central guards, strictly read-only 4-tier validation, and `playbooks/features.yml`.
+- **Slice 5B (Implemented on `feat/slice-5b-fim-docker-prereqs` — Pending Live Lab Acceptance):** Three declarative `features/*/manifest.yml` scopes reusing Slice 5A primitives with zero `ossec.conf` mutations and zero policy exceptions:
+  1. `feature:fim-ebpf-whodata` — kernel `>= 5.8`, BTF (`/sys/kernel/btf/vmlinux`), `wazuh-syscheckd`, eBPF `(6048)` runtime check with `(6959)` fallback detection.
+  2. `feature:fim-audit-whodata` — offline Nexus `auditd` package, `auditd.service` (`soc5_owned_unit: false`, provenance-protected), `af_unix.conf` probe, and non-immutable `auditctl -s` probe.
+  3. `feature:docker-listener` — offline Nexus `python3-docker` package ONLY (never installs/manages `docker.io`/`docker.service`), `docker`/`urllib3` compatibility probe, `/var/ossec/wodles/docker/DockerListener` executable check, and `/var/run/docker.sock` probe.
+- **Slice 5C (Planned — Not Yet Implemented):** Local SCA policies, custom Active Response binaries, local Command Monitoring, local Sockets, and independent custom resource monitoring scripts.
+- **Slice 6 (Planned — Not Yet Implemented):** External security tools (`tools/*/manifest.yml` — Auditd rule suites, YARA, ClamAV, and **Rustinel**, preserving official Wazuh 5.0.0 Sigma and CTI/IOC detection without duplicating Wazuh Manager/Indexer detection pipelines) reusing the exact Slice 5A shared primitives.
 
 ---
 

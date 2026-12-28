@@ -2,7 +2,7 @@
 
 Independent catalog for Wazuh 5.0.0 endpoint-side feature prerequisites and local integrations that **cannot** be managed safely through Wazuh Manager centralized configuration (`agent.conf`).
 
-> **Slice 5A Status:** This directory defines the manifest contract only. Individual feature manifests (Docker Listener, FIM Who-data prerequisites, local SCA policies, custom Active Response, local Command Monitoring, local Sockets) will be added in Slices 5B and 5C after Slice 5A core primitives are lab-verified.
+> **Status (Slice 5B — Branch `feat/slice-5b-fim-docker-prereqs`):** Includes the three Slice 5B endpoint prerequisite/readiness manifests (`fim-ebpf-whodata`, `fim-audit-whodata`, `docker-listener`), all strictly preserving Wazuh Manager ownership of `<syscheck>` / `<wodle>` and zero security-lock relaxation. Slice 5C manifests (local SCA policies, custom Active Response binaries, local Command Monitoring, local Sockets) are not yet added.
 
 ## Manifest Contract (`features/<id>/manifest.yml`)
 

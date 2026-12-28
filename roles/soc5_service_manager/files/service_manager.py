@@ -343,6 +343,109 @@ def run_read_only_probes(probes: list[dict], backend: _MockSystemdBackend | _Rea
                     "observed": st,
                 }
             )
+        elif kind == "file_exists":
+            raw_paths = pr.get("paths")
+            if isinstance(raw_paths, list):
+                paths = [str(p).strip() for p in raw_paths if str(p).strip()]
+            elif pr.get("path"):
+                paths = [str(pr["path"]).strip()]
+            else:
+                paths = []
+            match_mode = str(pr.get("match_mode") or "any").strip().lower()
+            req_exec = bool(pr.get("require_executable", False))
+            matched_paths: list[str] = []
+            for fp in paths:
+                if os.path.isfile(fp) and ((not req_exec) or os.access(fp, os.X_OK)):
+                    matched_paths.append(fp)
+            if not paths:
+                ok = False
+            elif match_mode == "all":
+                ok = len(matched_paths) == len(paths)
+            else:
+                ok = len(matched_paths) > 0
+            out.append(
+                {
+                    "name": name,
+                    "kind": kind,
+                    "status": "passed" if ok else "failed",
+                    "checked_paths": paths,
+                    "matched_paths": matched_paths,
+                    "require_executable": req_exec,
+                }
+            )
+        elif kind == "python_module":
+            mod_name = str(pr.get("module") or "").strip()
+            check_docker_urllib3 = bool(pr.get("check_docker_urllib3_compat", False))
+            override = pr.get("override_probe_result")
+            if isinstance(override, dict):
+                mod_ok = bool(override.get("imported", False))
+                mod_ver = str(override.get("module_version") or "")
+                urllib3_ver = str(override.get("urllib3_version") or "")
+                compat_ok = bool(override.get("compatible", True))
+                detail = str(override.get("detail") or "")
+                if mod_ok and check_docker_urllib3 and override.get("compatible") is None:
+                    d_maj = _parse_kernel_tuple(mod_ver)[0] if mod_ver else 0
+                    u_maj = _parse_kernel_tuple(urllib3_ver)[0] if urllib3_ver else 0
+                    if d_maj and u_maj and d_maj < 6 and u_maj >= 2:
+                        compat_ok = False
+                        detail = f"Incompatible docker {mod_ver} with urllib3 {urllib3_ver} (Wazuh DockerListener requires docker>=6 or urllib3<2)"
+            elif not re.match(r"^[a-zA-Z_][a-zA-Z0-9_.]*$", mod_name):
+                mod_ok = False
+                mod_ver = ""
+                urllib3_ver = ""
+                compat_ok = False
+                detail = f"Invalid Python module name '{mod_name}'"
+            else:
+                import importlib
+
+                mod_ver = ""
+                urllib3_ver = ""
+                compat_ok = True
+                detail = ""
+                try:
+                    mod_obj = importlib.import_module(mod_name)
+                    mod_ok = True
+                    mod_ver = str(getattr(mod_obj, "__version__", "") or "")
+                    if check_docker_urllib3:
+                        try:
+                            u_obj = importlib.import_module("urllib3")
+                            urllib3_ver = str(getattr(u_obj, "__version__", "") or "")
+                        except Exception:
+                            urllib3_ver = ""
+                        d_maj = _parse_kernel_tuple(mod_ver)[0] if mod_ver else 0
+                        u_maj = _parse_kernel_tuple(urllib3_ver)[0] if urllib3_ver else 0
+                        if d_maj and u_maj and d_maj < 6 and u_maj >= 2:
+                            compat_ok = False
+                            detail = (
+                                f"Incompatible python3-docker {mod_ver} with urllib3 {urllib3_ver} "
+                                "(known Wazuh 5.0.0 DockerListener breakage; requires docker>=6 or urllib3<2)"
+                            )
+                        else:
+                            # Also verify UnixHTTPAdapter import succeeds cleanly
+                            try:
+                                importlib.import_module("docker.transport.unixconn")
+                            except Exception as exc:
+                                compat_ok = False
+                                detail = f"docker.transport.unixconn import error: {exc}"
+                except Exception as exc:
+                    mod_ok = False
+                    compat_ok = False
+                    detail = str(exc)
+
+            passed = mod_ok and compat_ok
+            out.append(
+                {
+                    "name": name,
+                    "kind": kind,
+                    "module": mod_name,
+                    "status": "passed" if passed else "failed",
+                    "imported": mod_ok,
+                    "module_version": mod_ver,
+                    "urllib3_version": urllib3_ver,
+                    "compatible": compat_ok,
+                    "detail": detail,
+                }
+            )
         else:
             out.append({"name": name, "kind": kind, "status": "unavailable", "detail": f"unknown probe kind '{kind}'"})
     return out

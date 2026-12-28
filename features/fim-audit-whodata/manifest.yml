@@ -1,0 +1,76 @@
+---
+api_version: soc5.feature/v1
+id: fim-audit-whodata
+version: "1.0.0"
+description: >-
+  Endpoint-side Auditd package, af_unix plugin, non-immutable audit subsystem, and
+  auditd.service prerequisites for Wazuh 5.0.0 FIM Audit Who-data monitoring.
+ownership_note: >-
+  Wazuh Manager retains sole ownership of <syscheck> (including <whodata><provider>audit</provider>
+  and <directories whodata="yes">) via /var/ossec/etc/shared/agent.conf. Ansible prepares
+  only the offline Nexus auditd package and auditd.service (preserving pre_existing
+  provenance and refcounts with future Slice 6 Auditd rule suites). Custom Auditd rule
+  files are intentionally out of scope for Slice 5B.
+
+applies_to:
+  distributions:
+    - Ubuntu
+    - Debian
+  architectures:
+    - x86_64
+    - aarch64
+
+dependencies: []
+conflicts: []
+
+packages:
+  common:
+    - auditd
+
+artifacts: []
+
+services:
+  - name: auditd.service
+    enabled: true
+    active: true
+    soc5_owned_unit: false
+
+config: {}
+
+central_active_guards:
+  - description: "Central FIM Who-data monitoring in agent.conf"
+    section: syscheck
+    child_tag: directories
+    child_attr_filter:
+      whodata: "yes"
+
+validation:
+  probes:
+    - name: auditd_af_unix_plugin
+      kind: file_exists
+      paths:
+        - "/etc/audit/plugins.d/af_unix.conf"
+        - "/etc/audisp/plugins.d/af_unix.conf"
+      match_mode: any
+    - name: auditd_not_immutable
+      kind: auditd_not_immutable
+    - name: syscheckd_binary
+      kind: file_exists
+      path: "{{ wazuh_agent_base_dir }}/bin/wazuh-syscheckd"
+      require_executable: true
+  central_checks:
+    - section: syscheck
+      child_tag: directories
+      child_attr_filter:
+        whodata: "yes"
+  runtime_log_patterns:
+    - 'wazuh-syscheckd:.*\(6024\):'
+    - 'wazuh-syscheckd:.*Audit.*who-data'
+    - 'wazuh-syscheckd:.*whodata.*audit'
+  runtime_negative_log_patterns:
+    - 'wazuh-syscheckd:.*Audit.*immutable'
+    - 'wazuh-syscheckd:.*Failed to.*audit'
+    - 'wazuh-syscheckd:.*\(6910\):'
+  telemetry_log_patterns:
+    - 'wazuh-syscheckd:.*FIM synchronization finished successfully'
+    - 'wazuh-syscheckd:.*FIM synchronization finished: nothing to send'

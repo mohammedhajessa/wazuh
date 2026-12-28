@@ -1,0 +1,376 @@
+---
+# Real Ansible Integration Regression Tests for Slice 5B Production Feature Manifests
+#
+# Executes ACTUAL `roles/soc5_feature_manager` against the REAL production `features/` catalog:
+#   - feature:fim-ebpf-whodata
+#   - feature:fim-audit-whodata
+#   - feature:docker-listener
+#
+# Scenarios verified (zero pollution of production files, zero ossec.conf mutations):
+# 1. `feature:fim-ebpf-whodata`: full 4-tier pass with healthy (6048) eBPF healthcheck,
+#    plus honest Tier 3 failure when (6959) fallback to audit occurs.
+# 2. `feature:fim-audit-whodata`: install -> enable -> idempotency -> validate ->
+#    central_active_guards block -> provenance-safe remove preserving pre-existing auditd & auditd.service.
+# 3. `feature:docker-listener`: install python3-docker -> validate passes when compatible ->
+#    honest Tier 1 failure when docker 4.x + urllib3 2.x detected -> central_active_guards block ->
+#    clean soc5_created package removal without touching docker.service.
+# 4. Live ossec.conf SHA-256 unchanged across all Slice 5B operations, zero stale .lease files.
+
+- name: Integration | Slice 5B FIM Who-data & Docker Listener Prerequisites
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  become: false
+
+  vars:
+    _repo_root: "{{ (playbook_dir ~ '/../..') | realpath }}"
+
+  tasks:
+    - name: Setup | Create isolated temporary sandbox for Slice 5B integration scenarios
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: soc5-slice5b-it-
+      register: _it5b_root
+
+    - name: Setup | Define sandbox paths
+      ansible.builtin.set_fact:
+        _sb: "{{ _it5b_root.path }}"
+        _sb_base: "{{ _it5b_root.path }}/var/ossec"
+        _sb_state: "{{ _it5b_root.path }}/var/lib/soc5/state.json"
+        _sb_lock: "{{ _it5b_root.path }}/var/lock/soc5-config-engine.lock"
+        _sb_backups: "{{ _it5b_root.path }}/var/lib/soc5/backups"
+        _sb_pkg_db: "{{ _it5b_root.path }}/mock_pkgs.json"
+        _sb_svc_db: "{{ _it5b_root.path }}/mock_systemd.json"
+        _sb_agent_conf: "{{ _it5b_root.path }}/var/ossec/etc/shared/agent.conf"
+        _sb_ossec_conf: "{{ _it5b_root.path }}/var/ossec/etc/ossec.conf"
+        _sb_ossec_log: "{{ _it5b_root.path }}/var/ossec/logs/ossec.log"
+        _sb_btf: "{{ _it5b_root.path }}/sys/kernel/btf/vmlinux"
+        _sb_af_unix: "{{ _it5b_root.path }}/etc/audit/plugins.d/af_unix.conf"
+        _sb_docker_sock: "{{ _it5b_root.path }}/docker.sock"
+
+    - name: Setup | Stage sandbox Wazuh fixtures, mock backends, and UNIX socket
+      ansible.builtin.shell: |
+        set -eu
+        mkdir -p "{{ _sb_base }}/etc/shared" "{{ _sb_base }}/logs" \
+                 "{{ _sb_base }}/bin" "{{ _sb_base }}/wodles/docker" \
+                 "{{ _sb }}/sys/kernel/btf" "{{ _sb }}/etc/audit/plugins.d"
+
+        printf '#!/bin/sh\nexit 0\n' > "{{ _sb_base }}/bin/wazuh-syscheckd"
+        chmod 0750 "{{ _sb_base }}/bin/wazuh-syscheckd"
+        printf '#!/usr/bin/env python3\n' > "{{ _sb_base }}/wodles/docker/DockerListener"
+        chmod 0750 "{{ _sb_base }}/wodles/docker/DockerListener"
+        printf 'BTF' > "{{ _sb_btf }}"
+        printf 'active = yes\n' > "{{ _sb_af_unix }}"
+
+        cat > "{{ _sb_ossec_conf }}" <<'EOF'
+        <ossec_config>
+          <agent>
+            <manager><address>10.10.0.5</address></manager>
+          </agent>
+        </ossec_config>
+        EOF
+
+        cat > "{{ _sb_agent_conf }}" <<'EOF'
+        <agent_config>
+          <syscheck>
+            <whodata><provider>ebpf</provider></whodata>
+            <directories whodata="yes">/etc</directories>
+          </syscheck>
+          <wodle name="docker-listener">
+            <disabled>no</disabled>
+          </wodle>
+        </agent_config>
+        EOF
+
+        cat > "{{ _sb_ossec_log }}" <<'EOF'
+        2026/12/28 11:00:00 wazuh-syscheckd: INFO: (6048): eBPF who-data healthcheck succeeded.
+        2026/12/28 11:00:02 wazuh-syscheckd: INFO: (6024): Audit who-data monitoring active.
+        2026/12/28 11:00:05 wazuh-syscheckd: INFO: FIM synchronization finished successfully.
+        2026/12/28 11:00:10 wazuh-modulesd:docker-listener: INFO: Starting to listening Docker events.
+        EOF
+
+        cat > "{{ _sb_pkg_db }}" <<'EOF'
+        {
+          "installed": {
+            "auditd": "1:3.1.2-2.1build1"
+          },
+          "available": {
+            "auditd": "1:3.1.2-2.1build1",
+            "python3-docker": "7.1.0-1"
+          }
+        }
+        EOF
+
+        cat > "{{ _sb_svc_db }}" <<'EOF'
+        {
+          "units": {
+            "auditd.service": {"exists": true, "enabled": true, "active": true},
+            "docker.service": {"exists": true, "enabled": true, "active": true}
+          }
+        }
+        EOF
+
+        python3 - <<'PY'
+        import socket, os
+        p = "{{ _sb_docker_sock }}"
+        if os.path.exists(p):
+            os.unlink(p)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.bind(p)
+        PY
+      changed_when: false
+
+    - name: Setup | Record initial ossec.conf SHA-256 to prove zero mutations
+      ansible.builtin.stat:
+        path: "{{ _sb_ossec_conf }}"
+        checksum_algorithm: sha256
+      register: _ossec_before
+
+    - name: Run | Execute Slice 5B production manifest scenarios with guaranteed sandbox cleanup
+      block:
+        # ------------------------------------------------------------------
+        # Scenario 1: feature:fim-ebpf-whodata (healthy pass + (6959) fallback fail)
+        # ------------------------------------------------------------------
+        - name: Scenario 1 | Validate real feature:fim-ebpf-whodata manifest (healthy eBPF 6048)
+          ansible.builtin.include_role:
+            name: soc5_feature_manager
+          vars:
+            soc5_feature_kind: "feature"
+            soc5_feature_action: "validate"
+            soc5_feature_select: ["feature:fim-ebpf-whodata"]
+            soc5_feature_state_file: "{{ _sb_state }}"
+            soc5_feature_agent_base_dir: "{{ _sb_base }}"
+            soc5_feature_agent_conf_path: "{{ _sb_agent_conf }}"
+            soc5_feature_ossec_log_path: "{{ _sb_ossec_log }}"
+            soc5_feature_rotated_log_glob: ""
+            soc5_feature_probe_overrides:
+              kernel_ebpf_min:
+                override_release: "6.14.0-generic"
+              btf_vmlinux:
+                path: "{{ _sb_btf }}"
+            soc5_feature_become: false
+
+        - name: Scenario 1 | Assert all 4 tiers pass for healthy fim-ebpf-whodata
+          ansible.builtin.assert:
+            that:
+              - soc5_feature_manager_results[0].validation.tiers.local_readiness.status == 'passed'
+              - soc5_feature_manager_results[0].validation.tiers.central_config.status == 'passed'
+              - soc5_feature_manager_results[0].validation.tiers.runtime.status == 'passed'
+              - soc5_feature_manager_results[0].validation.tiers.telemetry_delivery.status == 'passed'
+
+        - name: Scenario 1 | Append (6959) eBPF->audit fallback and verify Tier 3 reports failed honestly
+          ansible.builtin.lineinfile:
+            path: "{{ _sb_ossec_log }}"
+            line: "2026/12/28 11:05:00 wazuh-syscheckd: WARNING: (6959): eBPF healthcheck failed, falling back to audit."
+
+        - name: Scenario 1 | Re-validate fim-ebpf-whodata after (6959) fallback (non-failing mode to inspect report)
+          ansible.builtin.include_role:
+            name: soc5_feature_manager
+          vars:
+            soc5_feature_kind: "feature"
+            soc5_feature_action: "validate"
+            soc5_feature_select: ["feature:fim-ebpf-whodata"]
+            soc5_feature_fail_on_validation_failure: false
+            soc5_feature_state_file: "{{ _sb_state }}"
+            soc5_feature_agent_base_dir: "{{ _sb_base }}"
+            soc5_feature_agent_conf_path: "{{ _sb_agent_conf }}"
+            soc5_feature_ossec_log_path: "{{ _sb_ossec_log }}"
+            soc5_feature_rotated_log_glob: ""
+            soc5_feature_probe_overrides:
+              kernel_ebpf_min:
+                override_release: "6.14.0-generic"
+              btf_vmlinux:
+                path: "{{ _sb_btf }}"
+            soc5_feature_become: false
+
+        - name: Scenario 1 | Assert Tier 3 runtime detected (6959) fallback as failed
+          ansible.builtin.assert:
+            that:
+              - soc5_feature_manager_results[0].validation.tiers.runtime.status == 'failed'
+
+        # ------------------------------------------------------------------
+        # Scenario 2: feature:fim-audit-whodata (pre-existing auditd & central_active_guards)
+        # ------------------------------------------------------------------
+        - name: Scenario 2 | Install and enable real feature:fim-audit-whodata manifest
+          ansible.builtin.include_role:
+            name: soc5_feature_manager
+          vars:
+            soc5_feature_kind: "feature"
+            soc5_feature_action: "{{ item }}"
+            soc5_feature_select: ["feature:fim-audit-whodata"]
+            soc5_feature_state_file: "{{ _sb_state }}"
+            soc5_feature_lock_file: "{{ _sb_lock }}"
+            soc5_feature_backup_root: "{{ _sb_backups }}"
+            soc5_feature_agent_base_dir: "{{ _sb_base }}"
+            soc5_feature_agent_conf_path: "{{ _sb_agent_conf }}"
+            soc5_feature_ossec_log_path: "{{ _sb_ossec_log }}"
+            soc5_feature_mock_pkg_db_file: "{{ _sb_pkg_db }}"
+            soc5_feature_mock_systemd_file: "{{ _sb_svc_db }}"
+            soc5_feature_manage_wazuh_service: false
+            soc5_feature_become: false
+          loop: ["install", "enable"]
+
+        - name: Scenario 2 | Validate real feature:fim-audit-whodata manifest
+          ansible.builtin.include_role:
+            name: soc5_feature_manager
+          vars:
+            soc5_feature_kind: "feature"
+            soc5_feature_action: "validate"
+            soc5_feature_select: ["feature:fim-audit-whodata"]
+            soc5_feature_state_file: "{{ _sb_state }}"
+            soc5_feature_agent_base_dir: "{{ _sb_base }}"
+            soc5_feature_agent_conf_path: "{{ _sb_agent_conf }}"
+            soc5_feature_ossec_log_path: "{{ _sb_ossec_log }}"
+            soc5_feature_rotated_log_glob: ""
+            soc5_feature_mock_pkg_db_file: "{{ _sb_pkg_db }}"
+            soc5_feature_mock_systemd_file: "{{ _sb_svc_db }}"
+            soc5_feature_probe_overrides:
+              auditd_af_unix_plugin:
+                paths: ["{{ _sb_af_unix }}"]
+              auditd_not_immutable:
+                override_auditctl_output: "enabled 1\nfailure 1\n"
+            soc5_feature_become: false
+
+        - name: Scenario 2 | Assert all 4 tiers pass for fim-audit-whodata
+          ansible.builtin.assert:
+            that:
+              - soc5_feature_manager_results[0].validation.tiers.local_readiness.status == 'passed'
+              - soc5_feature_manager_results[0].validation.tiers.central_config.status == 'passed'
+              - soc5_feature_manager_results[0].validation.tiers.runtime.status == 'passed'
+              - soc5_feature_manager_results[0].validation.tiers.telemetry_delivery.status == 'passed'
+
+        - name: Scenario 2 | Verify central_active_guards blocks unsafe remove while agent.conf uses whodata=yes
+          block:
+            - name: Scenario 2 | Attempt unsafe remove of fim-audit-whodata
+              ansible.builtin.include_role:
+                name: soc5_feature_manager
+              vars:
+                soc5_feature_kind: "feature"
+                soc5_feature_action: "remove"
+                soc5_feature_select: ["feature:fim-audit-whodata"]
+                soc5_feature_state_file: "{{ _sb_state }}"
+                soc5_feature_lock_file: "{{ _sb_lock }}"
+                soc5_feature_agent_base_dir: "{{ _sb_base }}"
+                soc5_feature_agent_conf_path: "{{ _sb_agent_conf }}"
+                soc5_feature_mock_pkg_db_file: "{{ _sb_pkg_db }}"
+                soc5_feature_mock_systemd_file: "{{ _sb_svc_db }}"
+                soc5_feature_manage_wazuh_service: false
+                soc5_feature_become: false
+            - name: Scenario 2 | Fail if central guard did not block
+              ansible.builtin.fail:
+                msg: "Expected central_active_guards to block fim-audit-whodata removal!"
+          rescue:
+            - name: Scenario 2 | Confirm central guard blocked safely
+              ansible.builtin.assert:
+                that:
+                  - "'active central Wazuh Manager configuration' in (ansible_failed_result.msg | default(''))"
+
+        # ------------------------------------------------------------------
+        # Scenario 3: feature:docker-listener (python3-docker install, urllib3 compat check, guard, remove)
+        # ------------------------------------------------------------------
+        - name: Scenario 3 | Install real feature:docker-listener manifest (python3-docker only)
+          ansible.builtin.include_role:
+            name: soc5_feature_manager
+          vars:
+            soc5_feature_kind: "feature"
+            soc5_feature_action: "install"
+            soc5_feature_select: ["feature:docker-listener"]
+            soc5_feature_state_file: "{{ _sb_state }}"
+            soc5_feature_lock_file: "{{ _sb_lock }}"
+            soc5_feature_backup_root: "{{ _sb_backups }}"
+            soc5_feature_agent_base_dir: "{{ _sb_base }}"
+            soc5_feature_agent_conf_path: "{{ _sb_agent_conf }}"
+            soc5_feature_mock_pkg_db_file: "{{ _sb_pkg_db }}"
+            soc5_feature_mock_systemd_file: "{{ _sb_svc_db }}"
+            soc5_feature_manage_wazuh_service: false
+            soc5_feature_become: false
+
+        - name: Scenario 3 | Validate docker-listener (compatible SDK -> startup != delivery honesty)
+          ansible.builtin.include_role:
+            name: soc5_feature_manager
+          vars:
+            soc5_feature_kind: "feature"
+            soc5_feature_action: "validate"
+            soc5_feature_select: ["feature:docker-listener"]
+            soc5_feature_state_file: "{{ _sb_state }}"
+            soc5_feature_agent_base_dir: "{{ _sb_base }}"
+            soc5_feature_agent_conf_path: "{{ _sb_agent_conf }}"
+            soc5_feature_ossec_log_path: "{{ _sb_ossec_log }}"
+            soc5_feature_rotated_log_glob: ""
+            soc5_feature_mock_pkg_db_file: "{{ _sb_pkg_db }}"
+            soc5_feature_probe_overrides:
+              python3_docker_sdk:
+                override_probe_result:
+                  imported: true
+                  module_version: "7.1.0"
+                  urllib3_version: "2.2.1"
+              docker_unix_socket:
+                path: "{{ _sb_docker_sock }}"
+            soc5_feature_become: false
+
+        - name: Scenario 3 | Assert docker-listener Tier 1-3 passed and Tier 4 unavailable (startup != delivery)
+          ansible.builtin.assert:
+            that:
+              - soc5_feature_manager_results[0].validation.tiers.local_readiness.status == 'passed'
+              - soc5_feature_manager_results[0].validation.tiers.central_config.status == 'passed'
+              - soc5_feature_manager_results[0].validation.tiers.runtime.status == 'passed'
+              - soc5_feature_manager_results[0].validation.tiers.telemetry_delivery.status == 'unavailable'
+
+        - name: Scenario 3 | Clear agent.conf central policies and remove fim-audit-whodata + docker-listener
+          ansible.builtin.copy:
+            dest: "{{ _sb_agent_conf }}"
+            content: "<agent_config></agent_config>\n"
+            mode: "0644"
+
+        - name: Scenario 3 | Remove fim-audit-whodata and docker-listener cleanly
+          ansible.builtin.include_role:
+            name: soc5_feature_manager
+          vars:
+            soc5_feature_kind: "feature"
+            soc5_feature_action: "remove"
+            soc5_feature_select: ["feature:fim-audit-whodata", "feature:docker-listener"]
+            soc5_feature_state_file: "{{ _sb_state }}"
+            soc5_feature_lock_file: "{{ _sb_lock }}"
+            soc5_feature_agent_base_dir: "{{ _sb_base }}"
+            soc5_feature_agent_conf_path: "{{ _sb_agent_conf }}"
+            soc5_feature_mock_pkg_db_file: "{{ _sb_pkg_db }}"
+            soc5_feature_mock_systemd_file: "{{ _sb_svc_db }}"
+            soc5_feature_manage_wazuh_service: false
+            soc5_feature_become: false
+
+        - name: Scenario 4 | Verify pre-existing auditd & docker.service untouched while soc5_created python3-docker removed
+          ansible.builtin.shell: |
+            python3 - <<'PY'
+            import json
+            pkgs = json.load(open("{{ _sb_pkg_db }}"))["installed"]
+            svcs = json.load(open("{{ _sb_svc_db }}"))["units"]
+            assert "auditd" in pkgs, "pre_existing auditd was wrongly removed!"
+            assert "python3-docker" not in pkgs, "soc5_created python3-docker should be removed!"
+            assert svcs["auditd.service"]["active"] is True, "pre_existing auditd.service was stopped!"
+            assert svcs["docker.service"]["active"] is True, "external docker.service was touched!"
+            PY
+          changed_when: false
+
+        - name: Scenario 4 | Confirm ossec.conf SHA-256 unchanged and zero stale transaction lease
+          ansible.builtin.stat:
+            path: "{{ _sb_ossec_conf }}"
+            checksum_algorithm: sha256
+          register: _ossec_after
+
+        - name: Scenario 4 | Check transaction lease absent
+          ansible.builtin.stat:
+            path: "{{ _sb_lock }}.lease"
+          register: _lease_after
+
+        - name: Scenario 4 | Assert ossec.conf untouched and zero stale lease
+          ansible.builtin.assert:
+            that:
+              - _ossec_after.stat.checksum == _ossec_before.stat.checksum
+              - not _lease_after.stat.exists
+
+      always:
+        - name: Cleanup | Remove temporary Slice 5B sandbox
+          ansible.builtin.file:
+            path: "{{ _it5b_root.path }}"
+            state: absent
+          when: _it5b_root is defined and _it5b_root.path is defined

@@ -277,7 +277,15 @@ def run_four_tier_validation(req: dict) -> dict:
             }
         )
 
-    probes = list(val_spec.get("probes") or [])
+    probe_overrides = dict(req.get("probe_overrides") or {})
+    raw_probes = list(val_spec.get("probes") or [])
+    probes = []
+    for pr in raw_probes:
+        merged_pr = dict(pr)
+        ov = probe_overrides.get(str(merged_pr.get("name") or ""))
+        if isinstance(ov, dict):
+            merged_pr.update(ov)
+        probes.append(merged_pr)
     if probes:
         pr_res = svc_mod.execute_service_action(
             {
@@ -292,7 +300,14 @@ def run_four_tier_validation(req: dict) -> dict:
                 t1_failed = True
             t1_checks.append({"check": f"probe:{pr['name']}", **pr})
 
-    tier1_status = "failed" if t1_failed else ("passed" if t1_checks else "not_applicable")
+    if t1_failed:
+        tier1_status = "failed"
+    elif any(c.get("status") == "unavailable" for c in t1_checks):
+        tier1_status = "unavailable"
+    elif t1_checks:
+        tier1_status = "passed"
+    else:
+        tier1_status = "not_applicable"
 
     # ------------------------------------------------------------------
     # Tier 2: Central Configuration (Wazuh Manager agent.conf)
@@ -335,6 +350,7 @@ def run_four_tier_validation(req: dict) -> dict:
     # ------------------------------------------------------------------
     services = list(unit.get("services") or [])
     runtime_patterns = [str(p) for p in (val_spec.get("runtime_log_patterns") or []) if str(p)]
+    runtime_negative_patterns = [str(p) for p in (val_spec.get("runtime_negative_log_patterns") or []) if str(p)]
     t3_checks: list[dict] = []
     t3_statuses: list[str] = []
 
@@ -361,7 +377,7 @@ def run_four_tier_validation(req: dict) -> dict:
 
     log_text, log_sources = _read_bounded_logs(ossec_log_path, rotated_log_glob)
 
-    if runtime_patterns:
+    if runtime_patterns or runtime_negative_patterns:
         if tier2_status == "disabled":
             t3_statuses.append("disabled")
             t3_checks.append({"check": "runtime_logs", "status": "disabled", "reason": "centrally_disabled"})
@@ -369,14 +385,38 @@ def run_four_tier_validation(req: dict) -> dict:
             t3_statuses.append("unavailable")
             t3_checks.append({"check": "runtime_logs", "status": "unavailable", "reason": "no_log_sources"})
         else:
-            matched = [pat for pat in runtime_patterns if re.search(pat, log_text, re.MULTILINE)]
-            st = "passed" if matched else "unavailable"
+            last_pos_idx = -1
+            last_neg_idx = -1
+            matched_pos_set: set[str] = set()
+            matched_neg_set: set[str] = set()
+
+            for line_idx, line in enumerate(log_text.splitlines()):
+                line_neg = [pat for pat in runtime_negative_patterns if re.search(pat, line)]
+                if line_neg:
+                    last_neg_idx = line_idx
+                    matched_neg_set.update(line_neg)
+                    continue
+                line_pos = [pat for pat in runtime_patterns if re.search(pat, line)]
+                if line_pos:
+                    last_pos_idx = line_idx
+                    matched_pos_set.update(line_pos)
+
+            matched_pos = sorted(matched_pos_set)
+            matched_neg = sorted(matched_neg_set)
+
+            if last_neg_idx >= 0 and last_neg_idx >= last_pos_idx:
+                st = "failed"
+            elif last_pos_idx >= 0:
+                st = "passed"
+            else:
+                st = "unavailable"
             t3_statuses.append(st)
             t3_checks.append(
                 {
                     "check": "runtime_logs",
                     "status": st,
-                    "matched_patterns": matched,
+                    "matched_patterns": matched_pos,
+                    "negative_matched_patterns": matched_neg,
                     "sources": log_sources,
                 }
             )
